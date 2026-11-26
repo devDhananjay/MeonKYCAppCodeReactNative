@@ -318,7 +318,7 @@ export function isCheckboxCheckedValue(value: any): boolean {
 /** Radio / radioButton / select — Yes/No style choice fields from workflow API. */
 export function isKycChoiceFieldType(type?: string | null): boolean {
   const t = (type ?? '').toLowerCase().trim();
-  return t === 'radio' || t === 'radiobutton' || t === 'select';
+  return t === 'radio' || t === 'radiobutton' || t === 'radio_button' || t === 'select';
 }
 
 /** Dropdown / radio placeholders from API (`value: "Select"`) — not real answers. */
@@ -351,6 +351,8 @@ export function looksLikePrepopulateSourceKey(s: string): boolean {
   const t = _stripFieldKeyPrefix(s);
   if (t.length === 0) return false;
   const lower = t.toLowerCase();
+  // Real URLs / data URIs are values (e.g. DigiLocker aadhar_image), never source keys.
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(t) || lower.startsWith('data:')) return false;
   // List/Map dumps that leaked into text controllers.
   if (lower.startsWith('[{') || lower.startsWith('{label:') || lower.includes('reverse_')) {
     return true;
@@ -397,6 +399,15 @@ export function resolveApiFieldSeedValue(field: AnyMap): any {
   ) {
     return pv;
   }
+
+  // Trading experience: never auto-select from defaultValue (user must pick).
+  const fieldName = (field.name == null ? '' : toStr(field.name)).toLowerCase();
+  const fieldLabel = (field.displayName == null ? '' : toStr(field.displayName)).toLowerCase();
+  const isTradingExperience =
+    fieldName.includes('trading_experience') ||
+    fieldName.includes('tradingexperience') ||
+    fieldLabel.includes('trading experience');
+  if (isTradingExperience) return null;
 
   const dv = field.defaultValue;
   if (typeof dv === 'boolean') return dv;

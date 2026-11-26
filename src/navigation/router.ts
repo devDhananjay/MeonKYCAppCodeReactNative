@@ -39,6 +39,9 @@ export function resolveLocation(location: string): RouteDef {
   const qp = splitQueryString(query);
 
   if (segs.length === 1 && segs[0] === '404') return {name: 'NotFound'};
+  if (segs.length === 1 && segs[0] === 'onboarding') {
+    return {name: 'Onboarding', params: undefined};
+  }
 
   if (segs.length === 2) {
     const [company, workflowName] = segs;
@@ -66,10 +69,35 @@ export function resolveLocation(location: string): RouteDef {
   return {name: 'NotFound'};
 }
 
-/** `GoRouter.go(location)` — replaces the whole stack with the target route. */
+/**
+ * `GoRouter.go(location)`.
+ *
+ * Important DigiLocker parity with Flutter `context.go`:
+ * when already on the same Home company/workflow, only update `queryParams`
+ * (do NOT remount). Remounting re-runs empty get-context and can reopen
+ * DigiLocker / wipe the post-verify step context.
+ */
 export function goTo(location: string): void {
   if (!navigationRef.isReady()) return;
   const route = resolveLocation(location);
+  const cur = navigationRef.getCurrentRoute() as
+    | {name?: string; params?: {company?: string; workflowName?: string; queryParams?: Record<string, string>}}
+    | undefined;
+
+  if (
+    route.name === 'Home' &&
+    cur?.name === 'Home' &&
+    cur.params?.company === route.params?.company &&
+    cur.params?.workflowName === route.params?.workflowName
+  ) {
+    navigationRef.dispatch(
+      CommonActions.setParams({
+        queryParams: route.params?.queryParams ?? {},
+      }),
+    );
+    return;
+  }
+
   navigationRef.dispatch(
     CommonActions.reset({
       index: 0,
@@ -79,5 +107,6 @@ export function goTo(location: string): void {
 }
 
 export function initialRoute(): RouteDef {
+  // Real KYC workflow (get-context + submit APIs) — not the static /onboarding demo.
   return resolveLocation(`/${EnvConfig.companyName}/${EnvConfig.workflowName}`);
 }

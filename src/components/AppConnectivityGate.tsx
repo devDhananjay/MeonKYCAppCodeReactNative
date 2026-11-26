@@ -1,9 +1,10 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {ActivityIndicator, Image, StyleSheet, Text, View} from 'react-native';
+import {Image, StyleSheet, View} from 'react-native';
 import {SafeAreaView} from 'react-native-safe-area-context';
 import {useConnectivity} from '../services/connectivityController';
 import {KycTheme} from '../theme/kycTheme';
 import {AppAssets} from '../utils/assets';
+import {Loader} from './Loader';
 import {NoInternetScreen} from './NoInternetScreen';
 
 function ConnectivitySplashLoader() {
@@ -12,16 +13,12 @@ function ConnectivitySplashLoader() {
       <SafeAreaView style={{flex: 1}}>
         <View style={{flex: 1, alignItems: 'center', justifyContent: 'center'}}>
           <Image
-            source={AppAssets.stoxboxLogo}
-            style={{height: 96, width: 145, borderRadius: 12}}
+            source={AppAssets.brandLogo}
+            style={{height: 72, width: 220, borderRadius: 8}}
             resizeMode="contain"
           />
           <View style={{height: 28}} />
-          <ActivityIndicator size="small" color={KycTheme.buttonEnabledPurple} />
-          <View style={{height: 16}} />
-          <Text style={{fontSize: 13, fontWeight: '500', color: '#475569'}}>
-            Setting things up, please wait...
-          </Text>
+          <Loader inline />
         </View>
       </SafeAreaView>
     </View>

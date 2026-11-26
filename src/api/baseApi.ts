@@ -71,15 +71,15 @@ function applyBearerAndCsrf(headers: Record<string, string>, token: string | nul
   headers.Authorization = `Bearer ${token}`;
   const csrf = csrfFromAccessToken(token);
   if (csrf != null) headers['X-CSRF-TOKEN'] = csrf;
+  // Web KYC auth cookie is `journey_access_token=<jwt>` (see accessCookies.js).
+  // Also keep Flask `session_id` from JWT payload when present.
+  const cookieParts: string[] = [];
+  const existing = headers.Cookie?.trim();
+  if (existing != null && existing.length > 0) cookieParts.push(existing);
+  cookieParts.push(`journey_access_token=${token}`);
   const sessionId = BaseAPI.sessionIdFromJwtAccessToken(token);
-  if (sessionId != null) {
-    const existing = headers.Cookie?.trim();
-    const sessionCookie = `session_id=${sessionId}`;
-    headers.Cookie =
-      existing == null || existing.length === 0
-        ? sessionCookie
-        : `${existing}; ${sessionCookie}`;
-  }
+  if (sessionId != null) cookieParts.push(`session_id=${sessionId}`);
+  headers.Cookie = cookieParts.join('; ');
 }
 
 class BaseAPIClass {

@@ -23,6 +23,7 @@ import type {
   WebViewMessageEvent,
   WebViewNavigationEvent,
   WebViewOpenWindowEvent,
+  WebViewProgressEvent,
 } from 'react-native-webview/lib/WebViewTypes';
 import CookieManager from '@react-native-cookies/cookies';
 import {
@@ -34,6 +35,7 @@ import {
 } from '@dr.pogodin/react-native-fs';
 import {PERMISSIONS, RESULTS, requestMultiple} from 'react-native-permissions';
 import {KycAPI} from '../api/kycApi';
+import {Loader} from '../components/Loader';
 import {ElevatedButton} from '../components/MaterialButtons';
 import {MaterialIcon} from '../components/MaterialIcon';
 import {goTo} from '../navigation/router';
@@ -79,6 +81,8 @@ const kMaxCloudesignAutoReloadAttempts = 3;
 const kMaxAaJsonErrorAutoReloadAttempts = 2;
 const kDefaultLoadTimeoutMs = 25000;
 const kEsignLoadTimeoutMs = 45000;
+/** CAMS AA pages (OTP etc.) often keep resources open past a normal HTML load. */
+const kAaLoadTimeoutMs = 60000;
 
 interface Props {
   url: string;
@@ -89,8 +93,16 @@ interface Props {
 
 type Timer = ReturnType<typeof setTimeout> | null;
 
-function createFields(url: string) {
+function createFields(url: string, opts: {title?: string} = {}) {
   const initialUri = uriTryParse(url);
+  const host = (initialUri?.host ?? '').toLowerCase();
+  const titleLower = (opts.title ?? '').toLowerCase();
+  const openedAsDigilocker =
+    titleLower.includes('digilocker') ||
+    host.includes('digilocker') ||
+    host.includes('digitallocker') ||
+    url.toLowerCase().includes('digilocker') ||
+    url.toLowerCase().includes('digitallocker');
   return {
     mounted: true,
     isLoading: true,
@@ -98,6 +110,8 @@ function createFields(url: string) {
     preservedState: (initialUri?.queryParameters.state ?? null) as string | null,
     preservedClientToken: (initialUri?.queryParameters.client_token ?? null) as string | null,
     preservedAuto: (initialUri?.queryParameters.auto ?? null) as string | null,
+    /** Sticky: DigiLocker OAuth may leave digitallocker.gov.in for a clean workflow URL. */
+    sawDigilockerUrl: openedAsDigilocker,
     hasSeenCleanUrl: false,
     permissionsRequested: false,
     hasReloadedAfterPermissions: false,
@@ -146,6 +160,11 @@ function createFields(url: string) {
     cloudesignInterruptRecoveryUsed: false,
     aaJsonErrorAutoReloadAttempts: 0,
     aaJsonErrorAutoReloadUrl: null as string | null,
+    /** Bumped on every onLoadStart — stale onLoadStop must not clear a newer load. */
+    loadGeneration: 0,
+    /** Dedupe onLoad + onLoadEnd for the same URL. */
+    lastFinishedUrl: null as string | null,
+    lastFinishedAt: 0,
     lastEsignPdfDownloadEventAt: null as number | null,
     /** Mirror of window.__meonUserGestureForDownload (sync reads in navigation callbacks). */
     gesture: false,
@@ -168,7 +187,7 @@ export function WebViewPage(props: Props) {
   const insets = useSafeAreaInsets();
   const store = useAppStoreRead();
   const connectivity = useConnectivityRead();
-  const [f] = useState(() => createFields(props.url));
+  const [f] = useState(() => createFields(props.url, {title: props.title}));
   const [, setTick] = useState(0);
   const rerender = () => {
     if (f.mounted) setTick(t => t + 1);
@@ -191,12 +210,23 @@ export function WebViewPage(props: Props) {
     return (
       u.includes('cloudesign') ||
       u.includes('esign.meon') ||
+      u.includes('esignuat') ||
       u.includes('esignservices') ||
       u.includes('/esign/') ||
       u.includes('proteantech') ||
+      u.includes('nsdl-esp') ||
       u.includes('pdf.js') ||
       u.includes('cdnjs.cloudflare.com/ajax/libs/pdf.js')
     );
+  }
+
+  /** Same document, only `#hash` changed (NSDL `#no-back-button` spam). */
+  function urlsEqualIgnoringHash(a: string, b: string): boolean {
+    const strip = (u: string) => {
+      const i = u.indexOf('#');
+      return (i >= 0 ? u.substring(0, i) : u).toLowerCase();
+    };
+    return strip(a).length > 0 && strip(a) === strip(b);
   }
 
   const isBlobDownloadUrl = (url: string): boolean => url.toLowerCase().startsWith('blob:');
@@ -308,11 +338,20 @@ export function WebViewPage(props: Props) {
     isAccountAggregatorUrl(props.url) ||
     isAccountAggregatorUrl(activeWebViewUrl());
 
-  /** True only for the DigiLocker KYC step (title + live URL). */
+  /** True for DigiLocker KYC step (title, sticky flag, or live DigiLocker URL). */
   function isDigilockerFlow(url?: string | null): boolean {
+    if (f.sawDigilockerUrl) return true;
     if (title.toLowerCase().includes('digilocker')) return true;
     const sample = url ?? activeWebViewUrl();
     return isDigilockerUrl(sample);
+  }
+
+  function markDigilockerIfNeeded(url: string): void {
+    if (f.sawDigilockerUrl) return;
+    if (isDigilockerUrl(url) || url.toLowerCase().includes('digitallocker')) {
+      f.sawDigilockerUrl = true;
+      debugPrint('[WebView] Marked DigiLocker flow from URL');
+    }
   }
 
   function isReversePennyDropUrl(url: string): boolean {
@@ -435,6 +474,113 @@ export function WebViewPage(props: Props) {
   function isOurWorkflowPath(path: string): boolean {
     const needle = `/${props.company}/${props.workflowName}`.toLowerCase();
     return path.toLowerCase().includes(needle);
+  }
+
+  /** CAMS/AA return payload: account_aggregator + encrypted result (ecres/resdate/fi). */
+  function hasAccountAggregatorCompletionParams(
+    params: Record<string, string> | null | undefined,
+  ): boolean {
+    if (params == null) return false;
+    const keys = Object.keys(params).map(k => k.toLowerCase());
+    const hasAa = keys.includes('account_aggregator');
+    const hasEcres = keys.includes('ecres');
+    const hasResdate = keys.includes('resdate');
+    const hasFi = keys.includes('fi');
+    // Backend return URLs typically include account_aggregator=cams plus ecres/resdate/fi.
+    return hasAa && (hasEcres || (hasResdate && hasFi));
+  }
+
+  function isOurFrontendHost(host: string): boolean {
+    const h = host.toLowerCase();
+    return (
+      ((h.includes('meon.co.in') || h.includes('stoxbox.in')) &&
+        !h.includes('api.') &&
+        !h.includes('accounts.') &&
+        !h.includes('digilocker.') &&
+        !h.includes('ipv.') &&
+        !h.includes('face')) ||
+      h.includes('localhost')
+    );
+  }
+
+  /**
+   * Flutter Meon-KYC-BP AA return: capture query params from the CAMS redirect URL
+   * (`account_aggregator`, `ecres`, `resdate`, `fi`) and pass them to get-context
+   * so the backend marks the AA step complete. Does NOT invent `success=yes`.
+   */
+  function maybeCompleteAccountAggregatorReturn(url: string): boolean {
+    if (f.redirectHandled || f.ipvSuccessHandoff) return false;
+    const uri = uriTryParse(url);
+    if (uri == null) return false;
+    if (!isOurFrontendHost(uri.host)) return false;
+    if (!hasAccountAggregatorCompletionParams(uri.queryParameters)) return false;
+
+    // Store all return params except routing keys (same as Flutter _captureCompletionParams).
+    for (const [key, value] of Object.entries(uri.queryParameters)) {
+      const keyLower = key.toLowerCase();
+      if (
+        value.length > 0 &&
+        keyLower !== 'state' &&
+        keyLower !== 'client_token' &&
+        keyLower !== 'auto'
+      ) {
+        f.completionParams[key] = value;
+      }
+    }
+    if ('state' in uri.queryParameters) f.preservedState = uri.queryParameters.state;
+    if ('client_token' in uri.queryParameters) {
+      f.preservedClientToken = uri.queryParameters.client_token;
+    }
+    if ('auto' in uri.queryParameters) f.preservedAuto = uri.queryParameters.auto;
+
+    debugPrint(
+      `[WebView] AA completion params detected — account_aggregator=${f.completionParams.account_aggregator ?? ''} ecresLen=${(f.completionParams.ecres ?? '').length} resdate=${f.completionParams.resdate ?? ''} fi=${f.completionParams.fi ?? ''}`,
+    );
+    showTransitionLoader('Preparing next step...');
+    void completeAccountAggregatorReturn();
+    return true;
+  }
+
+  /**
+   * Call get-context with AA return params (marks step complete on backend), then
+   * navigate to Home with the same query (Flutter parity + hasCompletionParams guard).
+   */
+  async function completeAccountAggregatorReturn(): Promise<void> {
+    if (f.redirectHandled || !f.mounted) return;
+    f.redirectHandled = true;
+
+    const queryParams: Record<string, string> = {};
+    if (f.preservedState != null) queryParams.state = f.preservedState;
+    if (f.preservedClientToken != null) queryParams.client_token = f.preservedClientToken;
+    if (f.preservedAuto != null) queryParams.auto = f.preservedAuto;
+    Object.assign(queryParams, f.completionParams);
+
+    const query = buildQuery(queryParams);
+    debugPrint(
+      `[WebView] AA get-context params keys=[${Object.keys(queryParams).join(',')}] queryLen=${query.length}`,
+    );
+
+    try {
+      const hasToken = await StorageService.hasAccessToken();
+      if (hasToken) {
+        store.setParams({company: props.company, workflowName: props.workflowName});
+        await store.fetchWorkflowFieldsWithAuth(props.company, props.workflowName, query);
+        if (store.errorWithAuth != null) {
+          debugPrint(`[WebView] AA get-context error: ${store.errorWithAuth}`);
+        } else {
+          debugPrint('[WebView] AA get-context OK — step should be marked complete');
+        }
+      } else {
+        debugPrint('[WebView] AA return — no auth token, navigating with params only');
+      }
+    } catch (e) {
+      debugPrint(`[WebView] AA get-context exception: ${e}`);
+    }
+
+    if (!f.mounted) return;
+    store.setReturningFromWebView(true);
+    // Home still receives params so hasCompletionParams skips re-opening AA redirect.
+    goTo(`/${props.company}/${props.workflowName}${query}`);
   }
 
   /**
@@ -895,9 +1041,21 @@ export function WebViewPage(props: Props) {
   function startLoadTimers(opts: {url?: string | null; resetMessageOnCancel?: boolean} = {}): void {
     cancelLoadTimers({resetLoadingMessage: opts.resetMessageOnCancel ?? true});
 
-    const sample = (opts.url ?? f.currentUrl).toLowerCase();
-    const heavy = isEsignPdfHeavyUrl(sample);
-    const timeoutMs = heavy ? kEsignLoadTimeoutMs : kDefaultLoadTimeoutMs;
+    const sample = opts.url ?? f.currentUrl;
+    const sampleLower = sample.toLowerCase();
+    const heavy = isEsignPdfHeavyUrl(sampleLower);
+    const aa =
+      isAccountAggregatorFlow() ||
+      isAccountAggregatorUrl(sample) ||
+      sampleLower.includes('camsfinserv');
+    const rpd = isReversePennyDropFlow() || isReversePennyDropUrl(sample);
+    const ipvFace =
+      isIpvOrFaceFinderUrl(sample) ||
+      title.toLowerCase().includes('face') ||
+      title.toLowerCase().includes('ipv');
+    // SPA flows often keep a second navigation open without onLoadEnd (hash churn, Digio, CAMS, NSDL).
+    const spaSoft = aa || rpd || ipvFace || heavy;
+    const timeoutMs = heavy ? kEsignLoadTimeoutMs : spaSoft ? kAaLoadTimeoutMs : kDefaultLoadTimeoutMs;
 
     if (heavy) {
       f.slowNetworkTimer = setTimeout(() => {
@@ -920,6 +1078,20 @@ export function WebViewPage(props: Props) {
 
     f.loadTimeoutTimer = setTimeout(() => {
       if (!f.mounted || !f.isLoading || f.hasError) return;
+      // SPA routes often never fire onLoadEnd while the page is already interactive.
+      // Reveal instead of blocking retry UI.
+      if (spaSoft && f.initialPageLoaded) {
+        const tag = aa ? 'AA' : rpd ? 'RPD' : heavy ? 'eSign' : 'Face/IPV';
+        debugPrint(
+          `[WebView] ${tag} load timeout (${timeoutMs / 1000}s) — revealing page (no retry overlay)`,
+        );
+        cancelLoadTimers({resetLoadingMessage: false});
+        f.isLoading = false;
+        f.hasError = false;
+        f.loadingMessage = 'Loading...';
+        rerender();
+        return;
+      }
       debugPrint(`[WebView] Load timeout (${timeoutMs / 1000}s) — showing retry UI`);
       f.isLoading = false;
       f.hasError = true;
@@ -927,6 +1099,22 @@ export function WebViewPage(props: Props) {
       f.loadingMessage = 'Loading...';
       rerender();
     }, timeoutMs);
+  }
+
+  /** Soft-complete loader once the document is mostly ready (AA SPA navigations). */
+  function revealLoadedPage(opts: {url?: string | null; reason: string} = {reason: 'ready'}): void {
+    if (!f.mounted || f.redirectHandled || f.ipvSuccessHandoff) return;
+    if (!f.isLoading && !f.hasError) return;
+    cancelLoadTimers({resetLoadingMessage: false});
+    f.isLoading = false;
+    f.hasError = false;
+    f.initialPageLoaded = true;
+    f.loadingMessage = 'Loading...';
+    if (opts.url != null && opts.url.length > 0) {
+      f.currentUrl = opts.url;
+    }
+    rerender();
+    debugPrint(`[WebView] Revealed page (${opts.reason}): ${opts.url ?? f.currentUrl}`);
   }
 
   /** Cancels load timers. Optionally keeps loadingMessage (e.g. before "Rendering document..."). */
@@ -1249,8 +1437,6 @@ export function WebViewPage(props: Props) {
     if (uri == null || Object.keys(uri.queryParameters).length === 0) return;
 
     const host = uri.host.toLowerCase();
-    const path = uri.path.toLowerCase();
-    const isWorkflowPath = isOurWorkflowPath(path);
     const isOurDomain =
       (host.includes('meon.co.in') || host.includes('stoxbox.in')) &&
       !host.includes('api.') &&
@@ -1273,21 +1459,19 @@ export function WebViewPage(props: Props) {
       completionParamKeys.includes(key.toLowerCase()),
     );
 
-    // Capture from completion URLs: our domain, has params
-    // If workflow path, only capture if it has completion params (e.g. ?esign=yes)
-    if (isOurDomain) {
-      if (!isWorkflowPath || hasCompletionParams) {
-        for (const [key, value] of Object.entries(uri.queryParameters)) {
-          const keyLower = key.toLowerCase();
-          // Never override routing params (state, client_token, auto) from intermediate domains
-          // These should always come from the final workflow URL (bp_flow, etc.)
-          if (value.length > 0 && keyLower !== 'state' && keyLower !== 'client_token' && keyLower !== 'auto') {
-            f.completionParams[key] = value;
-          }
+    // Only capture when a known completion signal is present (e.g. success=yes).
+    // Intermediate hosts like rpd.meon.co.in?tr_id=... must NOT pollute completionParams.
+    if (isOurDomain && hasCompletionParams) {
+      for (const [key, value] of Object.entries(uri.queryParameters)) {
+        const keyLower = key.toLowerCase();
+        // Never override routing params (state, client_token, auto) from intermediate domains
+        // These should always come from the final workflow URL (bp_flow, etc.)
+        if (value.length > 0 && keyLower !== 'state' && keyLower !== 'client_token' && keyLower !== 'auto') {
+          f.completionParams[key] = value;
         }
-        if (Object.keys(f.completionParams).length > 0) {
-          debugPrint(`[WebView] Captured completion params: ${toStr(f.completionParams)}`);
-        }
+      }
+      if (Object.keys(f.completionParams).length > 0) {
+        debugPrint(`[WebView] Captured completion params: ${toStr(f.completionParams)}`);
       }
     }
   }
@@ -1479,12 +1663,13 @@ export function WebViewPage(props: Props) {
     if (!f.mounted) return;
     showTransitionLoader(verifyCompleted ? 'Completing verification...' : 'Preparing next step...');
 
-    // When verifyCompleted=true (IPV success), call get-context API directly
-    // Don't navigate to route - let API call handle the data loading
+    // When verifyCompleted=true (IPV success / DigiLocker verify-page submit), call get-context.
     if (verifyCompleted) {
       const queryParams: Record<string, string> = {};
       if (state != null) queryParams.state = state;
       queryParams.success = 'yes';
+      // DigiLocker started on a ?verify= page still needs save:true via verify=digilocker.
+      appendDigilockerVerifyIfNeeded(queryParams);
 
       const queryString = buildQuery(queryParams);
 
@@ -1586,7 +1771,25 @@ export function WebViewPage(props: Props) {
     const path = uri.path.toLowerCase();
 
     // Also capture completion params from onLoadStop (in case shouldOverride wasn't called)
+    markDigilockerIfNeeded(url);
     captureCompletionParamsIfApplicable(url);
+
+    // AA return landed in WebView — close and advance to thank-you / next step.
+    if (maybeCompleteAccountAggregatorReturn(url)) {
+      return;
+    }
+    // Already captured AA params earlier but still on our frontend (e.g. clean workflow URL).
+    if (
+      !f.redirectHandled &&
+      isAccountAggregatorFlow() &&
+      hasAccountAggregatorCompletionParams(f.completionParams) &&
+      isOurFrontendHost(host)
+    ) {
+      debugPrint('[WebView] AA completion params already captured — closing WebView');
+      showTransitionLoader('Preparing next step...');
+      await completeAccountAggregatorReturn();
+      return;
+    }
 
     // Only update preserved routing params from our main frontend domains
     const isMainFrontendHost =
@@ -1884,7 +2087,14 @@ export function WebViewPage(props: Props) {
 
     // Capture completion params from success/return URLs (e.g. ?success=yes&transaction_id=...)
     // Works for RPD, DigiLocker, and other segments - any URL with params before final workflow URL
+    markDigilockerIfNeeded(url);
     captureCompletionParamsIfApplicable(url);
+
+    // Account Aggregator (CAMS): return URL with ecres/resdate/fi — close immediately
+    // so Home can get-context and show thank-you / next step (do not keep loading the web page).
+    if (maybeCompleteAccountAggregatorReturn(url)) {
+      return false;
+    }
 
     // IPV/Face success return — never load ekyc website; API only.
     if (!f.redirectHandled && !f.ipvSuccessHandoff && isIpvOrFaceSuccessReturnUrl(url)) {
@@ -1933,12 +2143,139 @@ export function WebViewPage(props: Props) {
         debugPrint('[WebView] Ignoring blob onLoadStart (PDF download only)');
         return;
       }
+
+      // RPD Digio SPA often fires a follow-up loadStart (same URL) without onLoadEnd.
+      // After the first successful paint, keep the page visible — white overlay + 25s
+      // retry was blocking the UPI screen on first open.
+      if (f.initialPageLoaded && isReversePennyDropUrl(urlStr) && !f.rpdSuccessHandled) {
+        f.currentUrl = urlStr;
+        f.hasError = false;
+        markDigilockerIfNeeded(urlStr);
+        captureCompletionParamsIfApplicable(urlStr);
+        const uri = uriTryParse(urlStr);
+        if (uri != null && Object.keys(uri.queryParameters).length > 0) {
+          const completionParamKeys = ['success', 'transaction_id', 'reversepennydrop', 'esign'];
+          const hasCompletionParams = Object.keys(uri.queryParameters).some(key =>
+            completionParamKeys.includes(key.toLowerCase()),
+          );
+          if (hasCompletionParams) {
+            debugPrint('[WebView] RPD completion params on soft nav — closing WebView');
+            f.rpdSuccessHandled = true;
+            Object.assign(f.completionParams, uri.queryParameters);
+            if (!('success' in f.completionParams)) {
+              f.completionParams.success = 'yes';
+            }
+            try {
+              store.setRpdSuccessReturn(true);
+            } catch (_) {}
+            void handleRedirectComplete({
+              state: uri.queryParameters.state ?? f.preservedState,
+              clientToken: uri.queryParameters.client_token ?? f.preservedClientToken,
+              auto: uri.queryParameters.auto ?? f.preservedAuto,
+              verifyCompleted: false,
+            });
+            return;
+          }
+        }
+        debugPrint(`[WebView] RPD soft nav (keep visible): ${urlStr}`);
+        rerender();
+        return;
+      }
+
+      // Face Finder / IPV SPA: same soft-nav issue after first paint (and after camera permission reload).
+      if (f.initialPageLoaded && isIpvOrFaceFinderUrl(urlStr) && !f.ipvSuccessHandoff) {
+        if (isIpvOrFaceSuccessReturnUrl(urlStr)) {
+          await beginIpvSuccessReturn(urlStr);
+          return;
+        }
+        f.currentUrl = urlStr;
+        f.hasError = false;
+        captureCompletionParamsIfApplicable(urlStr);
+        debugPrint(`[WebView] Face/IPV soft nav (keep visible): ${urlStr}`);
+        rerender();
+        return;
+      }
+
+      // CAMS AA OTP/SPA routes: after first paint, keep visible (no white overlay / 25s retry).
+      if (
+        f.initialPageLoaded &&
+        (isAccountAggregatorFlow() || isAccountAggregatorUrl(urlStr)) &&
+        !f.redirectHandled
+      ) {
+        if (maybeCompleteAccountAggregatorReturn(urlStr)) {
+          try {
+            ctrl.stopLoading();
+          } catch (_) {}
+          return;
+        }
+        f.currentUrl = urlStr;
+        f.hasError = false;
+        captureCompletionParamsIfApplicable(urlStr);
+        debugPrint(`[WebView] AA soft nav (keep visible): ${urlStr}`);
+        rerender();
+        return;
+      }
+
+      // NSDL / eSign: `#no-back-button` hash churn + gateway hops after first paint.
+      // Covering with white overlay makes the page look stuck for 25–45s.
+      if (f.initialPageLoaded && !f.redirectHandled) {
+        if (urlsEqualIgnoringHash(urlStr, f.currentUrl)) {
+          f.currentUrl = urlStr;
+          f.hasError = false;
+          debugPrint(`[WebView] Hash soft nav (keep visible): ${urlStr}`);
+          rerender();
+          return;
+        }
+        if (isEsignPdfHeavyUrl(urlStr)) {
+          f.currentUrl = urlStr;
+          f.hasError = false;
+          captureCompletionParamsIfApplicable(urlStr);
+          // Soft-nav must still close on completion (esign=yes etc.) — same as RPD.
+          const uri = uriTryParse(urlStr);
+          if (uri != null && !f.redirectHandled) {
+            const completionParamKeys = ['esign', 'success', 'transaction_id', 'verifycompleted'];
+            const hasCompletionParams = Object.keys(uri.queryParameters).some(key =>
+              completionParamKeys.includes(key.toLowerCase()),
+            );
+            if (hasCompletionParams) {
+              debugPrint('[WebView] eSign completion params on soft nav — closing WebView');
+              Object.assign(f.completionParams, uri.queryParameters);
+              void handleRedirectComplete({
+                state: uri.queryParameters.state ?? f.preservedState,
+                clientToken: uri.queryParameters.client_token ?? f.preservedClientToken,
+                auto: uri.queryParameters.auto ?? f.preservedAuto,
+                verifyCompleted:
+                  uri.queryParameters.esign?.toLowerCase() === 'yes' ||
+                  uri.queryParameters.success?.toLowerCase() === 'yes',
+              });
+              return;
+            }
+          }
+          if (isProceedToEsignFlowContext(urlStr)) {
+            await resetEsignDownloadUserGesture(ctrl);
+          }
+          debugPrint(`[WebView] eSign soft nav (keep visible): ${urlStr}`);
+          rerender();
+          return;
+        }
+      }
+
+      f.loadGeneration += 1;
       f.isLoading = true;
       f.hasError = false;
       f.currentUrl = urlStr;
+      markDigilockerIfNeeded(urlStr);
       rerender();
       startLoadTimers({url: urlStr});
       debugPrint(`[WebView] Page started: ${urlStr}`);
+
+      // Backup: AA return sometimes skips shouldOverride on Android — close here too.
+      if (maybeCompleteAccountAggregatorReturn(urlStr)) {
+        try {
+          ctrl.stopLoading();
+        } catch (_) {}
+        return;
+      }
 
       if (isProceedToEsignFlowContext(urlStr)) {
         await resetEsignDownloadUserGesture(ctrl);
@@ -1994,7 +2331,7 @@ export function WebViewPage(props: Props) {
     surfaceWebViewLoadFailure({errorUrl, code, description: message});
   }
 
-  /** `onLoadStop` */
+  /** `onLoad` / `onLoadEnd` — both wired; deduped below. */
   async function onLoadStop(e: WebViewNavigationEvent): Promise<void> {
     const urlStr = e.nativeEvent.url;
     if (urlStr == null || urlStr.length === 0) return;
@@ -2003,6 +2340,14 @@ export function WebViewPage(props: Props) {
       debugPrint(`[WebView] Ignoring page finished after redirect handoff: ${urlStr}`);
       return;
     }
+    // Deduplicate onLoad + onLoadEnd for the same URL (RN fires both).
+    const now = Date.now();
+    if (f.lastFinishedUrl === urlStr && now - f.lastFinishedAt < 800) {
+      return;
+    }
+    f.lastFinishedUrl = urlStr;
+    f.lastFinishedAt = now;
+    const genAtStart = f.loadGeneration;
     // Stop timeout/hint timers but keep overlay up briefly on eSign/PDF
     // so pdf.js / canvas can paint (avoids blank flash).
     cancelLoadTimers({resetLoadingMessage: false});
@@ -2045,16 +2390,12 @@ export function WebViewPage(props: Props) {
       f.aaJsonErrorAutoReloadAttempts < kMaxAaJsonErrorAutoReloadAttempts &&
       f.aaJsonErrorAutoReloadUrl !== urlStr
     ) {
-      // Prevent raw JSON "Pretty print" page flash: show loader
-      // immediately, then confirm via body text.
-      if (!f.mounted) return;
-      f.isLoading = true;
-      f.hasError = false;
-      f.loadingMessage = 'Preparing...';
-      f.currentUrl = urlStr;
-      rerender();
-
+      // Peek body for transient JSON errors without covering a healthy HTML page.
       const bodyText = await readMainFrameBodyText(ctrl);
+      if (genAtStart !== f.loadGeneration) {
+        debugPrint('[WebView] Ignoring stale AA body check after newer navigation');
+        return;
+      }
       const t = bodyText.trim().toLowerCase();
       const statusFalse =
         t.includes('"success":false') ||
@@ -2066,6 +2407,12 @@ export function WebViewPage(props: Props) {
         t.includes('"url":""') || t.includes('"url": ""') || t.includes('"url":"') || t.includes('"url": "');
 
       if (t.length > 0 && t.length <= 8000 && statusFalse && hasError && urlEmpty) {
+        if (!f.mounted) return;
+        f.isLoading = true;
+        f.hasError = false;
+        f.loadingMessage = 'Preparing...';
+        f.currentUrl = urlStr;
+        rerender();
         f.aaJsonErrorAutoReloadAttempts++;
         f.aaJsonErrorAutoReloadUrl = urlStr;
         debugPrint(
@@ -2082,6 +2429,10 @@ export function WebViewPage(props: Props) {
       await delay(1400);
     }
     if (!f.mounted) return;
+    if (genAtStart !== f.loadGeneration) {
+      debugPrint(`[WebView] Ignoring stale page finished after newer navigation: ${urlStr}`);
+      return;
+    }
     f.isLoading = false;
     f.hasError = false;
     f.initialPageLoaded = true;
@@ -2470,9 +2821,7 @@ export function WebViewPage(props: Props) {
     <View style={{flex: 1, paddingBottom: aa || f.keyboardVisible ? 0 : insets.bottom}}>
       {/* Main WebView */}
       {f.ipvPermissionGateActive ? (
-        <View style={{flex: 1, alignItems: 'center', justifyContent: 'center'}}>
-          <ActivityIndicator size="large" color={KycTheme.primary} />
-        </View>
+        <Loader minimal />
       ) : (
         <WebView
           key={f.webKey}
@@ -2520,6 +2869,37 @@ export function WebViewPage(props: Props) {
           }}
           onLoad={(ev: WebViewNavigationEvent): void => {
             void onLoadStop(ev);
+          }}
+          onLoadEnd={(ev: WebViewNavigationEvent | WebViewErrorEvent): void => {
+            // onLoadEnd is typed as navigation|error union; skip pure error payloads
+            // (those are handled by onError). Navigation finishes still call onLoadStop.
+            const ne = ev.nativeEvent as {url?: string; code?: number; description?: string};
+            if (ne.code != null && (ne.description != null || !ne.url)) return;
+            void onLoadStop(ev as WebViewNavigationEvent);
+          }}
+          onLoadProgress={(ev: WebViewProgressEvent): void => {
+            const progress = ev.nativeEvent.progress ?? 0;
+            const url = (ev.nativeEvent as {url?: string}).url ?? f.currentUrl;
+            const spaSoft =
+              isAccountAggregatorFlow() ||
+              isReversePennyDropFlow() ||
+              isReversePennyDropUrl(url) ||
+              isIpvOrFaceFinderUrl(url) ||
+              isEsignPdfHeavyUrl(url);
+            if (!spaSoft) return;
+            // Only for follow-up SPA routes — first page still waits for onLoadStop
+            // so transient JSON bridge pages are not flashed.
+            if (!f.initialPageLoaded) return;
+            if (progress < 0.9) return;
+            if (!f.isLoading || f.hasError || f.redirectHandled) return;
+            const tag = isAccountAggregatorFlow()
+              ? 'AA'
+              : isReversePennyDropUrl(url) || isReversePennyDropFlow()
+                ? 'RPD'
+                : isEsignPdfHeavyUrl(url)
+                  ? 'eSign'
+                  : 'Face/IPV';
+            revealLoadedPage({url, reason: `${tag} progress ${progress.toFixed(2)}`});
           }}
           onError={onLoadError}
           onMessage={(ev: WebViewMessageEvent): void => onMessage(ev, ctrl, false)}
@@ -2582,9 +2962,7 @@ export function WebViewPage(props: Props) {
             alignItems: 'center',
             justifyContent: 'center',
           }}>
-          <ActivityIndicator size="large" color={KycTheme.primary} />
-          <View style={{height: 20}} />
-          <Text style={{fontSize: 14, fontWeight: '500', color: '#757575'}}>{f.loadingMessage}</Text>
+          <Loader inline />
         </View>
       ) : null}
 

@@ -4,7 +4,7 @@ import {HttpResponse} from '../api/http';
 import {KycAPI} from '../api/kycApi';
 import {ChangeNotifier, useNotifier} from '../utils/changeNotifier';
 import {AnyMap, delay, isMap, splitQueryString, toStr} from '../utils/dartHelpers';
-import {debugPrint} from '../utils/debug';
+import {debugPrint, debugPrintLarge} from '../utils/debug';
 import {
   friendlyApiErrorMessage,
   isInvalidPanContextError,
@@ -245,9 +245,9 @@ export class AppStore extends ChangeNotifier {
     urlCompany: string,
     urlWorkflowName: string,
     fullQueryString: string,
-    options: {postBody?: AnyMap | null} = {},
+    options: {postBody?: AnyMap | null; silent?: boolean} = {},
   ): Promise<void> {
-    const {postBody} = options;
+    const {postBody, silent = false} = options;
     // Normalize query string: remove any leading '?' and rebuild path correctly
     const cleanQuery = fullQueryString.startsWith('?') ? fullQueryString.substring(1) : fullQueryString;
 
@@ -269,12 +269,19 @@ export class AppStore extends ChangeNotifier {
       }
     }
 
-    debugPrint(`[AppStore] fetchWorkflowFieldsWithAuth START: ${fullPath}`);
-    this._loadingWithAuth = true;
-    this._errorWithAuth = null;
-    this._lastGetContextStatusCode = null;
-    this._lastGetContextRawBody = null;
-    this.notifyListeners();
+    debugPrint(`[AppStore] fetchWorkflowFieldsWithAuth START: ${fullPath}${silent ? ' (silent)' : ''}`);
+    // Silent: keep current step UI (e.g. OTP Change) — no full-screen loader flash.
+    if (!silent) {
+      this._loadingWithAuth = true;
+      this._errorWithAuth = null;
+      this._lastGetContextStatusCode = null;
+      this._lastGetContextRawBody = null;
+      this.notifyListeners();
+    } else {
+      this._errorWithAuth = null;
+      this._lastGetContextStatusCode = null;
+      this._lastGetContextRawBody = null;
+    }
     try {
       let res: HttpResponse = await ApiClient.post(fullPath, {body: requestBody});
       const maxAttempts = 3;
@@ -291,6 +298,8 @@ export class AppStore extends ChangeNotifier {
         res = await ApiClient.post(fullPath, {body: requestBody});
       }
       debugPrint(`[AppStore] fetchWorkflowFieldsWithAuth Response: ${res.statusCode}`);
+      // Do NOT dump full get-context body — it can be huge and freeze Metro / JS thread
+      // (looked like "Something went wrong" after heavy console.warn spam).
       if (res.statusCode >= 200 && res.statusCode < 300) {
         const data = _parseJson(res.body);
         const success = isMap(data) && data.success === true;
@@ -317,6 +326,47 @@ export class AppStore extends ChangeNotifier {
             }
           }
 
+          // Compact field list for OTP digit / box count (context.page.fields).
+          try {
+            const page = isMap(data?.context) ? data.context.page : null;
+            const pageData = isMap(page) ? page.data : null;
+            const fields = Array.isArray(page?.fields)
+              ? page.fields
+              : Array.isArray(pageData?.fields)
+                ? pageData.fields
+                : Array.isArray(data?.fields)
+                  ? data.fields
+                  : [];
+            debugPrint(`[AppStore] get-context fields count=${fields.length}`);
+            const pageOtpLength =
+              isMap(page) ? (page.otpLength ?? page.otp_length ?? null) : null;
+            debugPrint(`[AppStore] get-context page.otpLength=${toStr(pageOtpLength)}`);
+            const summary = fields
+              .filter((f: any) => isMap(f))
+              .map((f: AnyMap) => ({
+                name: f.name,
+                type: f.type,
+                validation: f.validation,
+                size: f.size,
+                length: f.length,
+                maxLength: f.maxLength ?? f.maxlength ?? f.max_length,
+                otpLength: f.otpLength ?? f.otp_length,
+                otpField: f.otpField ?? f.otp_field,
+                setOtp: f.setOtp,
+                displayName: f.displayName ?? f.label,
+              }));
+            debugPrint(`[AppStore] get-context FIELDS SUMMARY: ${JSON.stringify(summary)}`);
+            const otpFields = summary.filter((f: any) => {
+              const n = String(f.name ?? '').toLowerCase();
+              const t = String(f.type ?? '').toLowerCase();
+              const v = String(f.validation ?? '').toLowerCase();
+              return t === 'otp' || v === 'otp' || n.includes('otp') || f.otpLength != null || f.setOtp === true;
+            });
+            debugPrint(`[AppStore] get-context OTP FIELDS: ${JSON.stringify(otpFields)}`);
+          } catch (e) {
+            debugPrint(`[AppStore] get-context fields summary failed: ${e}`);
+          }
+
           debugPrint('[AppStore] fetchWorkflowFieldsWithAuth OK');
         } else {
           this._lastGetContextStatusCode = res.statusCode;
@@ -339,12 +389,17 @@ export class AppStore extends ChangeNotifier {
           debugPrint(
             `[AppStore] fetchWorkflowFieldsWithAuth ERROR (success: false): ${this._errorWithAuth}`,
           );
+          debugPrintLarge(
+            '[AppStore] get-context ERROR body',
+            (errorMsg ?? res.body ?? '').substring(0, 1200),
+          );
         }
       } else {
         this._lastGetContextStatusCode = res.statusCode;
         this._lastGetContextRawBody = res.body;
         this._errorWithAuth = friendlyApiErrorMessage(res.body, {statusCode: res.statusCode});
-        debugPrint(`[AppStore] fetchWorkflowFieldsWithAuth ERROR: ${res.body}`);
+        debugPrint(`[AppStore] fetchWorkflowFieldsWithAuth ERROR status=${res.statusCode}`);
+        debugPrintLarge('[AppStore] get-context ERROR body', (res.body ?? '').substring(0, 1200));
       }
     } catch (e) {
       this._errorWithAuth = friendlyApiErrorMessage(String(e));

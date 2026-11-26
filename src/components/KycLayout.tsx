@@ -1,167 +1,149 @@
 import React from 'react';
-import {ScrollView, StatusBar, Text, View, Image} from 'react-native';
-import {SafeAreaView} from 'react-native-safe-area-context';
+import {ScrollView, StatusBar, Text, View} from 'react-native';
 import {KycTheme} from '../theme/kycTheme';
-import {AppAssets} from '../utils/assets';
-import {DocumentsHandySection} from './DocumentsHandySection';
+import {KycBrandHeader} from './KycBrandHeader';
+import {KycSupportFooter} from './KycSupportFooter';
+import {StepFade} from './StepFade';
 
 interface KycLayoutProps {
   children?: React.ReactNode;
   title?: string | null;
+  subtitle?: string | null;
   stepperSteps?: string[] | null;
   stepperIndex?: number | null;
   leading?: React.ReactNode;
   trailing?: React.ReactNode;
   showDocumentsSection?: boolean;
-  /** When true, skip Scaffold/SafeArea (for nested use) */
+  showFooter?: boolean;
+  showHeader?: boolean;
+  /** When true, skip outer StatusBar wrapper (HomePage already scaffolds). */
   skipScaffold?: boolean;
-}
-
-function isStartKycTitle(title: string | null | undefined): boolean {
-  if (title == null) return false;
-  const lower = title.toLowerCase();
-  return lower.includes('start your kyc') && lower.includes('pickup where you left off');
+  /** Bumps fade transition when the KYC step / overlay changes. */
+  contentKey?: string | null;
 }
 
 /**
- * Builds the page title section.
- * Special handling for the "Start your KYC" hero title from Figma:
- * first line bold 24, second line subtitle 14.
+ * Groww-style page title (large bold) with 1FC "Verify Your" split when present.
  */
-function TitleSection() {
+function PageTitleText({title}: {title: string}) {
+  const m = title.match(/^Verify Your\s+(.+)$/i);
+  if (m != null) {
+    return (
+      <View>
+        <Text
+          style={{
+            fontSize: 15,
+            fontWeight: '500',
+            color: KycTheme.textSecondary,
+            lineHeight: 20,
+          }}>
+          Verify Your
+        </Text>
+        <Text
+          style={{
+            fontSize: KycTheme.fontSizeTitle,
+            fontWeight: '700',
+            color: KycTheme.textPrimary,
+            lineHeight: 28,
+            letterSpacing: -0.4,
+            marginTop: 2,
+          }}>
+          {m[1]}
+        </Text>
+      </View>
+    );
+  }
   return (
-    <View style={{alignItems: 'flex-start'}}>
-      <Text style={{fontSize: 24, fontWeight: '700', color: KycTheme.textPrimary}}>Start your KYC</Text>
-      <View style={{height: 4}} />
-      <Text style={{fontSize: 14, fontWeight: '400', color: KycTheme.textSecondary}}>
-        or pickup where you left off
-      </Text>
-    </View>
-  );
-}
-
-function TopBar({leading, trailing}: {leading?: React.ReactNode; trailing?: React.ReactNode}) {
-  // If nothing to show, avoid taking vertical space
-  if (leading == null && trailing == null) return null;
-  return (
-    <View
+    <Text
       style={{
-        paddingLeft: KycTheme.spacingXl,
-        paddingTop: KycTheme.spacingSm,
-        paddingRight: KycTheme.spacingXl,
-        paddingBottom: KycTheme.spacingXs,
-        flexDirection: 'row',
-        alignItems: 'center',
+        fontSize: KycTheme.fontSizeTitle,
+        fontWeight: '700',
+        color: KycTheme.textPrimary,
+        lineHeight: 28,
+        letterSpacing: -0.4,
       }}>
-      {leading != null ? leading : null}
-      <View style={{flex: 1}} />
-      {trailing != null ? trailing : null}
+      {title}
+    </Text>
+  );
+}
+
+function TitleBlock({title, subtitle}: {title?: string | null; subtitle?: string | null}) {
+  if (title == null && subtitle == null) return null;
+  return (
+    <View style={{marginBottom: KycTheme.spacingSection + 4}}>
+      {title != null ? <PageTitleText title={title} /> : null}
+      {subtitle != null ? (
+        <>
+          <View style={{height: 10}} />
+          <Text style={{fontSize: 14, fontWeight: '400', color: KycTheme.textSecondary, lineHeight: 20}}>
+            {subtitle}
+          </Text>
+        </>
+      ) : null}
     </View>
   );
 }
 
-/** KYC screen layout from Figma: logo, optional stepper, content, documents section */
+/** KYC screen chrome: Groww layout density + 1FC colors. */
 export function KycLayout({
   children,
   title,
+  subtitle,
   leading,
   trailing,
-  showDocumentsSection = true,
+  showFooter = true,
+  showHeader = true,
   skipScaffold = false,
+  contentKey = null,
 }: KycLayoutProps) {
-  let content: React.ReactNode;
-  if (skipScaffold) {
-    // When skipping scaffold, return scrollable content directly (no Expanded)
-    const isFirstStep = isStartKycTitle(title);
-    content = (
-      <ScrollView
-        keyboardShouldPersistTaps="handled"
-        contentContainerStyle={{
-          paddingLeft: KycTheme.spacingXl,
-          paddingTop: KycTheme.spacingLg,
-          paddingRight: KycTheme.spacingXl,
-          paddingBottom: isFirstStep ? KycTheme.spacing3xl : KycTheme.spacingLg,
-        }}>
-        <View style={{maxWidth: 480, alignSelf: 'stretch'}}>
-          {isFirstStep ? (
-            <>
-              <View style={{flexDirection: 'row', justifyContent: 'center'}}>
-                <Image
-                  source={AppAssets.stoxboxLogo}
-                  style={{height: 88, width: 133, borderRadius: 12}}
-                  resizeMode="contain"
-                />
-              </View>
-              <View style={{height: 24}} />
-            </>
-          ) : null}
-          {title != null ? (
-            <>
-              <View style={{height: 20}} />
-              {isFirstStep ? (
-                <TitleSection />
-              ) : (
-                <Text style={{fontSize: 22, fontWeight: '700', color: KycTheme.textPrimary}}>{title}</Text>
-              )}
-              <View style={{height: 16}} />
-            </>
-          ) : null}
-          {children}
-          {showDocumentsSection ? (
-            <>
-              <View style={{height: 24}} />
-              <DocumentsHandySection />
-            </>
-          ) : null}
-        </View>
-      </ScrollView>
-    );
-    return <>{content}</>;
-  }
-
-  // Default: full layout with Expanded
-  content = (
-    <View style={{flex: 1}}>
-      {/* Top bar: minimal header (logout/back aligned right) */}
-      <TopBar leading={leading} trailing={trailing} />
-      {/* Stepper (hidden temporarily) - re-enable via stepperSteps / stepperIndex props. */}
-      <ScrollView
-        style={{flex: 1}}
-        keyboardShouldPersistTaps="handled"
-        contentContainerStyle={{
-          paddingHorizontal: KycTheme.spacingXl,
-          paddingVertical: KycTheme.spacingLg,
-        }}>
-        <View style={{maxWidth: 480, alignSelf: 'stretch'}}>
-          {title != null ? (
-            <>
-              {isStartKycTitle(title) ? (
-                <TitleSection />
-              ) : (
-                <Text style={{fontSize: KycTheme.fontSizeTitle, fontWeight: '700', color: KycTheme.textPrimary}}>
-                  {title}
-                </Text>
-              )}
-              <View style={{height: KycTheme.spacingSm}} />
-            </>
-          ) : null}
-          {children}
-          {showDocumentsSection ? (
-            <>
-              <View style={{height: KycTheme.spacing2xl}} />
-              <DocumentsHandySection />
-            </>
-          ) : null}
-        </View>
-      </ScrollView>
+  const fadeKey = (contentKey ?? '').trim().length > 0 ? contentKey!.trim() : 'kyc-step';
+  const body = (
+    <View style={{flex: 1, backgroundColor: KycTheme.white}}>
+      {showHeader ? <KycBrandHeader trailing={trailing} /> : null}
+      <View style={{flex: 1, backgroundColor: KycTheme.background}}>
+        {leading != null ? (
+          <View
+            style={{
+              paddingHorizontal: KycTheme.spacingSm,
+              paddingTop: KycTheme.spacingXs,
+              flexDirection: 'row',
+              alignItems: 'center',
+              backgroundColor: KycTheme.background,
+            }}>
+            {leading}
+          </View>
+        ) : null}
+        <ScrollView
+          style={{flex: 1, backgroundColor: KycTheme.background}}
+          keyboardShouldPersistTaps="handled"
+          nestedScrollEnabled
+          showsVerticalScrollIndicator
+          contentContainerStyle={{
+            flexGrow: 1,
+            paddingHorizontal: KycTheme.spacing2xl,
+            paddingTop: KycTheme.spacing2xl + 8,
+            paddingBottom: KycTheme.spacing2xl + 32,
+          }}>
+          <View style={{maxWidth: 390, alignSelf: 'stretch', width: '100%'}}>
+            <StepFade stepKey={fadeKey} durationMs={260}>
+              <TitleBlock title={title} subtitle={subtitle} />
+              {children}
+            </StepFade>
+          </View>
+        </ScrollView>
+      </View>
+      {showFooter ? <KycSupportFooter /> : null}
     </View>
   );
 
-  // Default: wrap in Scaffold and SafeArea
+  if (skipScaffold) {
+    return body;
+  }
+
   return (
-    <View style={{flex: 1, backgroundColor: KycTheme.background}}>
-      <StatusBar barStyle={KycTheme.statusBar.barStyle} />
-      <SafeAreaView style={{flex: 1}}>{content}</SafeAreaView>
+    <View style={{flex: 1, backgroundColor: KycTheme.white}}>
+      <StatusBar barStyle="dark-content" />
+      {body}
     </View>
   );
 }

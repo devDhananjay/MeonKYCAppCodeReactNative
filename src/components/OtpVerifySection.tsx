@@ -1,13 +1,12 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {ActivityIndicator, Pressable, Text, View} from 'react-native';
-import {KycTheme, withOpacity} from '../theme/kycTheme';
+import {KycTheme} from '../theme/kycTheme';
 import {AnyMap, intTryParse} from '../utils/dartHelpers';
-import {LoadingButton} from './LoadingButton';
-import {OtpInput, OtpInputSixBoxes} from './OtpInput';
+import {ElevatedButton} from './MaterialButtons';
+import {OtpInputSixBoxes} from './OtpInput';
 
-/** Minimum OTP digits required to enable Verify (email & phone both) */
-const minOtpLength = 6;
-
+/** Fallback when API does not specify length (Flutter OtpVerifySection default). */
+const DEFAULT_OTP_LENGTH = 6;
 function formatMmSs(seconds: number): string {
   const m = Math.trunc(seconds / 60);
   const s = seconds % 60;
@@ -15,8 +14,7 @@ function formatMmSs(seconds: number): string {
 }
 
 /**
- * Resend cooldown driven by API `otpExpiry.time` (seconds). Re-initialises whenever the
- * `otpExpiry` object identity changes (same as Flutter's `oldWidget.otpExpiry != widget.otpExpiry`).
+ * Resend cooldown driven by API `otpExpiry.time` (seconds).
  */
 function useResendCooldown(otpExpiry: AnyMap | null | undefined) {
   const [remaining, setRemaining] = useState(0);
@@ -73,8 +71,8 @@ function ResendRow({
   const canResend = onResendOtp != null && (!enabled || remaining === 0);
   const small = {fontSize: 13, color: KycTheme.textSecondary};
   return (
-    <View style={{flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', alignItems: 'center'}}>
-      <Text style={small}>{"Didn't receive OTP? "}</Text>
+    <View style={{flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center'}}>
+      <Text style={small}>{"Didn't receive it?"}</Text>
       {resendLoading ? (
         <View style={{flexDirection: 'row', alignItems: 'center'}}>
           <View style={{width: 12, height: 12, alignItems: 'center', justifyContent: 'center'}}>
@@ -103,8 +101,12 @@ function ResendRow({
 }
 
 interface OtpVerifySectionProps {
-  /** e.g. "We have sent you an OTP via sms on +91 9291929192" */
+  /** Destination line, e.g. "+91 9291929192" or email — shown inside "OTP sent to" card */
   sentToText: string;
+  /** Optional short label above boxes: "Mobile OTP" / "Email OTP" */
+  otpFieldLabel?: string | null;
+  /** Hint under label, e.g. "6-digit code sent to your mobile number" */
+  otpFieldHint?: string | null;
   onEdit?: (() => void) | null;
   onVerify: (otp: string) => void;
   onResendOtp?: (() => void) | null;
@@ -113,69 +115,107 @@ interface OtpVerifySectionProps {
   verifyLoading?: boolean;
   resendLoading?: boolean;
   otpLength?: number;
-  /** When true, show 6 separate OTP boxes (email_otp); when false, single field (mobile_otp) */
+  /** Kept for call-site compat; Figma always uses 6 boxes. */
   useSixBoxes?: boolean;
 }
 
-/** OTP verify block: instruction + Edit, OTP input, resend cooldown, Verify. */
+/** OTP verify block — Figma Mobile Individual card + six boxes + Continue→ */
 export function OtpVerifySection({
   sentToText,
+  otpFieldLabel = 'ENTER OTP',
+  otpFieldHint,
   onEdit,
   onVerify,
   onResendOtp,
   otpExpiry,
   verifyLoading = false,
   resendLoading = false,
-  otpLength = 6,
-  useSixBoxes = false,
+  otpLength = DEFAULT_OTP_LENGTH,
 }: OtpVerifySectionProps) {
   const [otp, setOtp] = useState('');
   const {remaining, enabled} = useResendCooldown(otpExpiry);
+  const requiredLength = otpLength > 0 ? otpLength : DEFAULT_OTP_LENGTH;
+  const canSubmit = otp.length >= requiredLength;
 
   return (
     <View style={{alignSelf: 'stretch'}}>
-      <View style={{flexDirection: 'row', alignItems: 'baseline'}}>
-        <Text style={{flex: 1, fontSize: 14, color: KycTheme.textPrimary}}>{sentToText}</Text>
+      {/* Groww-style destination card + 1FC colors */}
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          paddingVertical: 14,
+          paddingHorizontal: 16,
+          borderRadius: KycTheme.input.borderRadius,
+          backgroundColor: KycTheme.input.fill,
+        }}>
+        <View style={{flex: 1}}>
+          <Text style={{fontSize: 12, color: KycTheme.textSecondary, marginBottom: 4}}>OTP sent to</Text>
+          <Text style={{fontSize: 16, fontWeight: '600', color: KycTheme.textPrimary}}>{sentToText}</Text>
+        </View>
         {onEdit != null ? (
-          <Pressable onPress={onEdit}>
+          <Pressable onPress={onEdit} hitSlop={8} style={{paddingLeft: 8}}>
             <Text
               style={{
                 fontSize: 14,
                 fontWeight: '600',
                 color: KycTheme.primary,
                 textDecorationLine: 'underline',
+                textDecorationStyle: 'dotted',
               }}>
-              Edit
+              Change
             </Text>
           </Pressable>
         ) : null}
       </View>
-      <View style={{height: 20}} />
-      {useSixBoxes ? (
-        <OtpInputSixBoxes length={otpLength} onChanged={v => setOtp(v)} onComplete={v => setOtp(v)} />
-      ) : (
-        <OtpInput length={otpLength} onChanged={v => setOtp(v)} onComplete={v => setOtp(v)} />
-      )}
+
+      <View style={{height: 28}} />
+
+      <View style={{flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', marginBottom: 14}}>
+        <Text
+          style={{
+            fontSize: 15,
+            fontWeight: '700',
+            color: KycTheme.textPrimary,
+          }}>
+          {otpFieldLabel ?? 'Enter OTP'}
+        </Text>
+        {otpFieldHint != null && otpFieldHint.length > 0 ? (
+          <Text style={{flexShrink: 1, marginLeft: 8, fontSize: 12, color: KycTheme.textSecondary, textAlign: 'right'}}>
+            {otpFieldHint}
+          </Text>
+        ) : null}
+      </View>
+
+      <OtpInputSixBoxes
+        key={`otp-boxes-${requiredLength}`}
+        length={requiredLength}
+        onChanged={v => setOtp(v)}
+        onComplete={v => setOtp(v)}
+      />
       <View style={{height: 16}} />
       <ResendRow remaining={remaining} enabled={enabled} resendLoading={resendLoading} onResendOtp={onResendOtp} />
-      <View style={{height: 24}} />
-      <LoadingButton
-        onPressed={otp.length < minOtpLength ? null : () => onVerify(otp)}
-        isLoading={verifyLoading}
-        label="Verify"
+      <View style={{height: 28}} />
+      <ElevatedButton
+        fullWidth
+        minHeight={KycTheme.button.minHeight}
+        borderRadius={KycTheme.button.borderRadius}
+        paddingVertical={16}
+        paddingHorizontal={20}
+        trailingArrow={canSubmit && !verifyLoading}
+        arrowColor={KycTheme.brandAccent}
+        loading={verifyLoading}
         loadingLabel="Verifying..."
-        height={54}
-        style={{
-          backgroundColor: KycTheme.primary,
-          disabledBackgroundColor: withOpacity(KycTheme.primary, 0.5),
-          borderRadius: 12,
-        }}
+        label="Continue"
+        backgroundColor={!canSubmit || verifyLoading ? KycTheme.buttonDisabledPurple : KycTheme.primary}
+        disabledBackgroundColor={KycTheme.buttonDisabledPurple}
+        onPress={!canSubmit || verifyLoading ? null : () => onVerify(otp)}
       />
     </View>
   );
 }
 
-OtpVerifySection.minOtpLength = minOtpLength;
+OtpVerifySection.minOtpLength = DEFAULT_OTP_LENGTH;
 
 interface OtpResendControlsProps {
   otpExpiry?: AnyMap | null;
@@ -183,7 +223,7 @@ interface OtpResendControlsProps {
   resendLoading?: boolean;
 }
 
-/** Resend OTP link + 3 min cooldown (nominee opt-out uses normal form + this bar). */
+/** Resend OTP link + cooldown (nominee opt-out uses normal form + this bar). */
 export function OtpResendControls({otpExpiry, onResendOtp, resendLoading = false}: OtpResendControlsProps) {
   const {remaining, enabled} = useResendCooldown(otpExpiry);
   return <ResendRow remaining={remaining} enabled={enabled} resendLoading={resendLoading} onResendOtp={onResendOtp} />;

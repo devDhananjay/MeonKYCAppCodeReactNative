@@ -32,8 +32,13 @@ import {viewDocument} from '@react-native-documents/viewer';
 import {ApiClient} from '../api/apiClient';
 import type {HttpResponse} from '../api/http';
 import {KycAPI} from '../api/kycApi';
+import {fetchPanExportData} from '../api/panApi';
 import {SsoAPI} from '../api/ssoApi';
-import {resolveSsoCredentials, kHideOnboardingFormFooter} from '../sso/ssoTempCredentialsGate';
+import {
+  resolveSsoCredentials,
+  hasCompleteSsoCredentials,
+  kHideOnboardingFormFooter,
+} from '../sso/ssoTempCredentialsGate';
 import {
   FormFieldWidget,
   commitPendingDateInputs,
@@ -58,6 +63,7 @@ import {NomineeStepSection, OptOutDeclarationDialog} from '../components/Nominee
 import {OtpVerifySection} from '../components/OtpVerifySection';
 import {SegmentsSelection} from '../components/SegmentsSelection';
 import {BrokeragePlanDialog} from '../components/BrokeragePlanDialog';
+import {TermsConditionsPopover} from '../components/TermsConditionsPopover';
 import {MaterialIcon} from '../components/MaterialIcon';
 import {ElevatedButton, OutlinedButton, TextButton, KycCheckbox} from '../components/MaterialButtons';
 import {AlertDialogView} from '../components/AlertDialogView';
@@ -67,6 +73,8 @@ import {useConnectivityRead} from '../services/connectivityController';
 import {StorageService} from '../services/storageService';
 import {useAppStore} from '../store/appStore';
 import {KycTheme} from '../theme/kycTheme';
+import {figmaTitleForStep} from '../theme/figmaTitles';
+import {resolveOtpLengthFromField} from '../utils/otpLength';
 import {
   friendlyApiErrorMessage,
   invalidPanUserFacingMessage,
@@ -96,12 +104,115 @@ const GREEN_900 = '#1B5E20';
 const YELLOW_50 = '#FFFDE7';
 const YELLOW_200 = '#FFF59D';
 const YELLOW_900 = '#F57F17';
+
+/**
+ * Unauth get-workflow-details: `position` is often canvas `{x,y}`, not the step id.
+ * Step key lives in `name` / `data.label` (e.g. "mobile").
+ */
+function resolveUnauthWorkflowStep(workflow: AnyMap | null | undefined): {
+  position: string;
+  pageLabel: string;
+} {
+  if (!isMap(workflow)) return {position: '', pageLabel: ''};
+  const labelRaw =
+    (isMap(workflow.data) ? toStrOrNull(workflow.data.label) : null) ?? toStrOrNull(workflow.name) ?? '';
+  const pageLabel = labelRaw.trim().toLowerCase();
+  const rawPos = workflow.position;
+  let position = '';
+  if (typeof rawPos === 'string' && rawPos.trim().length > 0) {
+    position = rawPos.trim().toLowerCase();
+  } else {
+    const name = toStrOrNull(workflow.name)?.trim() ?? '';
+    position = (name.length > 0 ? name : pageLabel).toLowerCase();
+  }
+  return {position, pageLabel};
+}
 const GREY_600 = '#757575';
 const GREY_700 = '#616161';
 const ORANGE_400 = '#FFA726';
 const BP_WEALTH_TARIFF_PDF_ANDROID_ASSET = 'bpwealth_tariff_plan.pdf';
+/** Temporarily hide View Brokerage Plan + segments brokerage gate. Flip to true to restore. */
+const kShowViewBrokeragePlan = false;
 
 type Timer = ReturnType<typeof setTimeout> | null;
+
+/** Exchange / product segment checkboxes only (NSE/BSE/MCX/MF/… — not declarations). */
+function isSegmentOptionCheckboxField(f: AnyMap): boolean {
+  if ((toStrOrNull(f.type) ?? '').toLowerCase() !== 'checkbox') return false;
+  const n = (toStrOrNull(f.name) ?? '').toLowerCase();
+  const d = (toStrOrNull(f.displayName) ?? '').toLowerCase();
+  if (n.length === 0) return false;
+  if (n === 'brokerage_plan' || n.includes('brokerage')) return false;
+  if (isSegmentDeclarationCheckboxField(f)) return false;
+  // Product / exchange style options (StockKart + Groww naming).
+  const blob = `${n} ${d}`;
+  return (
+    /\bnse\b/.test(blob) ||
+    /\bbse\b/.test(blob) ||
+    /\bmcx\b/.test(blob) ||
+    n.includes('nse_') ||
+    n.includes('bse_') ||
+    n.includes('_cash') ||
+    n.includes('_fo') ||
+    n.includes('_currency') ||
+    n.includes('_commodity') ||
+    n.includes('slbm') ||
+    n === 'mf' ||
+    n.includes('mutual') ||
+    d.includes('mutual fund') ||
+    d.includes('cash') ||
+    d.includes('equity') ||
+    d.includes('f&o') ||
+    d.includes('fno') ||
+    d.includes('derivative') ||
+    d.includes('commodit') ||
+    d.includes('currency') ||
+    d.includes('debt') ||
+    /\bmcx\b/.test(d)
+  );
+}
+
+/** Declarations on segments step (PEP, FATCA, ECN, running account, … — not exchange options). */
+function isSegmentDeclarationCheckboxField(f: AnyMap): boolean {
+  if ((toStrOrNull(f.type) ?? '').toLowerCase() !== 'checkbox') return false;
+  const n = (toStrOrNull(f.name) ?? '').toLowerCase();
+  const d = (toStrOrNull(f.displayName) ?? '').toLowerCase();
+  if (n.length === 0) return false;
+  if (n === 'brokerage_plan' || n.includes('brokerage')) return false;
+  const blob = `${n} ${d}`;
+  if (
+    n === 'politically_exposed' ||
+    n === 'pep' ||
+    n.includes('politically_exposed') ||
+    n.includes('political_exposed') ||
+    d.includes('politically exposed') ||
+    d.includes('political exposed')
+  ) {
+    return true;
+  }
+  return (
+    n.includes('fatca') ||
+    n.includes('crs') ||
+    n.includes('ecn') ||
+    n.includes('running_account') ||
+    n.includes('runningaccount') ||
+    n.includes('regulatory') ||
+    n.includes('declaration') ||
+    n.includes('authorisation') ||
+    n.includes('authorization') ||
+    d.includes('fatca') ||
+    d.includes('crs') ||
+    d.includes('ecn') ||
+    d.includes('running account') ||
+    d.includes('regulatory') ||
+    d.includes('sebi') ||
+    d.includes('declaration') ||
+    d.includes('authorisation') ||
+    d.includes('authorization') ||
+    d.includes('communications on email') ||
+    (blob.includes('politically') && blob.includes('expos'))
+  );
+}
 
 /** Instance fields of Flutter's `_HomePageState`. */
 function createFields() {
@@ -137,6 +248,14 @@ function createFields() {
     /** PAN step (`pan10`): last `kyc-post-v2` `msg` / `message` from API (shown on form). */
     panStepApiFeedback: '',
     panStepApiFeedbackIsError: false,
+    /** PAN export-data fallback when DigiLocker / context did not prefill PAN+DOB. */
+    panExportLoading: false,
+    panExportLastPan: null as string | null,
+    panExportStepKey: null as string | null,
+    /** Bumped after export-data fill so TextInputs remount with new values. */
+    panExportUiEpoch: 0,
+    /** Guarantees UI shows export-data values even if coalesce/seed fights formData. */
+    panExportDisplayOverride: null as Record<string, string> | null,
     termsAccepted: true, // Terms & Conditions checkbox (mobile step) — auto-selected
     showTermsError: false, // Show validation message under T&C checkbox
     /** Mobile step: auto-tick Terms & Conditions once per visit. */
@@ -159,10 +278,21 @@ function createFields() {
      */
     persistedMobileDigitsForOtp: null as string | null,
     persistedEmailForOtp: null as string | null,
+    /**
+     * STOCKART `api_review_edit_page` often stays on `mobile_otp`/`email_otp` after Change.
+     * Enter local edit mode so the user can update destination + resend OTP (web inline Edit).
+     */
+    otpEditDestination: null as 'mobile' | 'email' | null,
+    otpEditDraft: '',
     /** Segments step only: user must open brokerage dialog and tap Done — never default-apply. */
     segmentsBrokerageStepKey: null as string | null,
     segmentsBrokerageUserConfirmed: false,
     segmentsBpDefaultsStepKey: null as string | null,
+    /**
+     * otpLength from Send-OTP fields (e.g. email.otpLength=4, mobile_number.otpLength=6).
+     * get-context OTP verify pages often omit length — keyed by otpField / module name.
+     */
+    cachedOtpLengthByTarget: {} as Record<string, number>,
     /** Last good authenticated step — avoids flashing unauth "Start your KYC" during get-context. */
     cachedAuthenticatedPageFields: null as any,
     cachedPageTitle: null as string | null,
@@ -176,6 +306,10 @@ function createFields() {
     activeFieldsSyncKey: null as string | null,
     /** Max-3 product: auto-submit through unwanted additional_nominee* steps. */
     autoSkipAdditionalNomineeDepth: 0,
+    /** Bridge `continue` step: auto-click submit once per page id; keep loader on screen. */
+    continueAutoSubmitKey: null as string | null,
+    continueAutoSubmitDepth: 0,
+    autoSubmittingContinue: false,
     // ---- State that Flutter kept in local dialog routes (modals here are state-driven) ----
     fatcaModalVisible: false,
     ddpiModalVisible: false,
@@ -187,6 +321,7 @@ function createFields() {
       resolve: (v: 'save' | 'retake' | null) => void;
     },
     termsModalVisible: false,
+    termsPopoverAnchorY: null as number | null,
     brokeragePlanDialogVisible: false,
     tariffPdfPreviewVisible: false,
     bpWealthTariffPdfOpening: false,
@@ -212,6 +347,7 @@ export function HomePage(props: Props) {
     rerender();
   };
   const {height: windowHeight} = useWindowDimensions();
+  const termsLinkRef = useRef<View>(null);
   const widget = props;
   const mounted = () => h.mounted;
   /** Mirrors `widget.queryParams.entries.map(...).join('&')` building (`?a=b&c=d`). */
@@ -425,6 +561,19 @@ export function HomePage(props: Props) {
       return true;
     }
 
+    const creds = resolveSsoCredentials();
+    const mobileNumber = creds.mobileNumber;
+    const email = creds.email;
+
+    // Only SSO when both mobile + email are provided; otherwise start from mobile number step.
+    if (!hasCompleteSsoCredentials(creds)) {
+      debugPrint(
+        `[HomePage] SSO skipped — need both mobile and email (mobile=${mobileNumber.length > 0} email=${email.length > 0}); starting mobile flow`,
+      );
+      h.ssoAttempted = true;
+      return false;
+    }
+
     if (mounted()) {
       setState(() => {
         h.ssoInProgress = true;
@@ -433,12 +582,7 @@ export function HomePage(props: Props) {
       h.ssoInProgress = true;
     }
     try {
-      const creds = resolveSsoCredentials();
-      const mobileNumber = creds.mobileNumber;
-      const email = creds.email;
-
       debugPrint(`[HomePage] SSO credentials mobile=${mobileNumber} email=${email}`);
-
       debugPrint('[HomePage] No access token - attempting SSO login...');
 
       const tokens = await SsoAPI.getSsoRouteTokens({
@@ -512,10 +656,12 @@ export function HomePage(props: Props) {
       let hasToken = await StorageService.hasAccessToken();
       debugPrint(`[HomePage] _loadWorkflow hasToken=${hasToken}`);
 
-      // Auto-SSO only on fresh app journey when there is no saved token.
+      // Auto-SSO only when both mobile + email are set; otherwise start from mobile number.
+      const hasSsoCreds = hasCompleteSsoCredentials();
       const shouldTrySso =
         !h.ssoAttempted &&
         StorageService.ssoAutoLoginEnabled &&
+        hasSsoCreds &&
         !s.isReturningFromWebView &&
         !hasToken;
       if (shouldTrySso) {
@@ -525,7 +671,7 @@ export function HomePage(props: Props) {
         hasToken = hasToken || ssoOk;
       } else if (!h.ssoAttempted) {
         debugPrint(
-          `[HomePage] Skipping auto-SSO (returnFromWebView=${s.isReturningFromWebView}, ssoAutoEnabled=${StorageService.ssoAutoLoginEnabled})`,
+          `[HomePage] Skipping auto-SSO (returnFromWebView=${s.isReturningFromWebView}, ssoAutoEnabled=${StorageService.ssoAutoLoginEnabled}, hasSsoCreds=${hasSsoCreds})`,
         );
         h.ssoAttempted = true;
       }
@@ -543,6 +689,37 @@ export function HomePage(props: Props) {
           }
           debugPrint(`[HomePage] _loadWorkflow DONE (unauth fallback), store.error=${s.error}`);
           return;
+        }
+
+        // Cold start still on mobile/email OTP → show login (mobile entry), not Enter OTP.
+        // Users expect the number screen by default; leftover OTP sessions feel like a bug.
+        if (!s.isReturningFromWebView) {
+          const bootCtx =
+            isMap(s.fieldsWithAuth) && isMap(s.fieldsWithAuth.context) ? s.fieldsWithAuth.context : null;
+          const bootPos = (toStrOrNull(bootCtx?.position) ?? '').toLowerCase();
+          const stuckOnLoginOtp =
+            bootPos === 'mobile_otp' ||
+            bootPos.startsWith('mobile_otp') ||
+            bootPos === 'email_otp' ||
+            bootPos.startsWith('email_otp');
+          if (stuckOnLoginOtp) {
+            debugPrint(
+              `[HomePage] Boot session on ${bootPos} — clearing auth so mobile login shows by default`,
+            );
+            await KycAPI.clearJourneySession(widget.company, widget.workflowName);
+            await StorageService.clearAuthTokens();
+            clearAuthenticatedStepCache();
+            h.persistedMobileDigitsForOtp = null;
+            h.persistedEmailForOtp = null;
+            h.otpEditDestination = null;
+            h.otpEditDraft = '';
+            h.isAuthenticated = false;
+            s.resetState();
+            s.setParams({company: widget.company, workflowName: widget.workflowName});
+            await s.fetchWorkflowFields(widget.company, widget.workflowName);
+            debugPrint('[HomePage] _loadWorkflow DONE (reset OTP session → mobile login)');
+            return;
+          }
         }
 
         // Extract workflowId from design_template (format: "company-workflowId-number")
@@ -700,9 +877,16 @@ export function HomePage(props: Props) {
         rerender();
       }
 
-      // Clear isReturningFromWebView only when we stayed on this page (no route
-      // change happened) and there is no pending retry error to display.
-      if (mounted() && !navigatingAway && s.isReturningFromWebView && h.webViewReturnError == null) {
+      // Always clear the WebView-return loader once get-context finished successfully.
+      // Skipping clear when `navigatingAway` (same-route goTo refresh after eSign/AA)
+      // left isReturningFromWebView=true and blocked activate_fno / next-step UI forever.
+      if (
+        mounted() &&
+        s.isReturningFromWebView &&
+        h.webViewReturnError == null &&
+        s.error == null &&
+        (isMap(s.fieldsWithAuth) || isMap(s.fields))
+      ) {
         s.setReturningFromWebView(false);
         stopReturnFlowTimers();
       }
@@ -1107,7 +1291,14 @@ export function HomePage(props: Props) {
 
       if (path.includes('esign') || query.includes('esign')) {
         module = 'Proceed to eSign';
-      } else if (host.includes('digilocker') || path.includes('digilocker') || query.includes('digilocker')) {
+      } else if (
+        host.includes('digilocker') ||
+        host.includes('digitallocker') ||
+        path.includes('digilocker') ||
+        path.includes('digitallocker') ||
+        query.includes('digilocker') ||
+        query.includes('digitallocker')
+      ) {
         module = 'Digilocker';
       } else if (
         path.includes('reverse_pennydrop') ||
@@ -1282,6 +1473,9 @@ export function HomePage(props: Props) {
         return h.submitFrozenFormSnapshot[name];
       }
     }
+    if (h.panExportDisplayOverride != null && name in h.panExportDisplayOverride) {
+      return h.panExportDisplayOverride[name];
+    }
     return formNotifier.formData[name];
   }
 
@@ -1366,14 +1560,88 @@ export function HomePage(props: Props) {
   function submitValidationStep(s: AppStore): {position: string | null; pageLabel: string | null} {
     const withAuth = isMap(s.fieldsWithAuth) ? s.fieldsWithAuth : null;
     const c = isMap(withAuth?.context) ? withAuth!.context : null;
-    let position: string | null = toStrOrNull(c?.position)?.toLowerCase() ?? null;
+    // Auth context.position is a step string; ignore non-string canvas leftovers.
+    let position: string | null = typeof c?.position === 'string' ? c.position.toLowerCase() : null;
     let pageLabel: string | null = toStrOrNull(c?.page?.data?.label)?.toLowerCase() ?? null;
     if ((position ?? '').length === 0 || (pageLabel ?? '').length === 0) {
-      const workflow = isMap(s.fields) ? s.fields : null;
-      position = (toStrOrNull(workflow?.position) ?? '').toLowerCase();
-      pageLabel = (toStrOrNull(workflow?.data?.label) ?? '').toLowerCase();
+      const unauth = resolveUnauthWorkflowStep(isMap(s.fields) ? s.fields : null);
+      if ((position ?? '').length === 0) position = unauth.position;
+      if ((pageLabel ?? '').length === 0) pageLabel = unauth.pageLabel;
     }
     return {position, pageLabel};
+  }
+
+  /** Silent bridge page after AA / other redirects — auto-submit, no form UI. */
+  function isContinueKycStep(position: string | null | undefined, pageLabel: string | null | undefined): boolean {
+    const p = (position ?? '').toLowerCase().trim();
+    const l = (pageLabel ?? '').toLowerCase().trim();
+    return p === 'continue' || l === 'continue';
+  }
+
+  /**
+   * When workflow lands on `continue`, auto-press submit (skip validation) and keep
+   * a full-screen loader — user should never interact with this bridge step.
+   */
+  async function maybeAutoSubmitContinueStep(s: AppStore): Promise<boolean> {
+    if (!mounted()) return false;
+    if (h.continueAutoSubmitDepth >= 3) return false;
+    if (h.autoSubmittingContinue) return false;
+
+    const step = submitValidationStep(s);
+    if (!isContinueKycStep(step.position, step.pageLabel)) return false;
+
+    const withAuth = isMap(s.fieldsWithAuth) ? s.fieldsWithAuth : null;
+    const pageId = toStrOrNull(withAuth?.context?.page?.id) ?? '';
+    const stepKey = `continue|${pageId}|${step.position ?? ''}`;
+    if (h.continueAutoSubmitKey === stepKey) return false;
+    h.continueAutoSubmitKey = stepKey;
+
+    debugPrint(`[HomePage] continue step — auto-submitting (key=${stepKey})`);
+    h.autoSubmittingContinue = true;
+    h.continueAutoSubmitDepth++;
+    rerender();
+    try {
+      // Bridge page: no user fields — skip validation like Submit Anyway.
+      await handleCommonSubmit(true);
+    } finally {
+      h.continueAutoSubmitDepth--;
+      const next = submitValidationStep(s);
+      if (!isContinueKycStep(next.position, next.pageLabel)) {
+        h.autoSubmittingContinue = false;
+        h.continueAutoSubmitKey = null;
+      }
+      if (mounted()) rerender();
+    }
+    return true;
+  }
+
+  /** Schedule continue auto-submit from render (covers get-context / AA return paths). */
+  function scheduleContinueAutoSubmitIfNeeded(s: AppStore): void {
+    const step = submitValidationStep(s);
+    if (!isContinueKycStep(step.position, step.pageLabel)) {
+      if (h.continueAutoSubmitKey != null && !h.autoSubmittingContinue) {
+        h.continueAutoSubmitKey = null;
+      }
+      return;
+    }
+    if (h.submitLoading || h.autoSubmittingContinue) return;
+    if (h.continueAutoSubmitDepth >= 3) return;
+
+    const withAuth = isMap(s.fieldsWithAuth) ? s.fieldsWithAuth : null;
+    const pageId = toStrOrNull(withAuth?.context?.page?.id) ?? '';
+    const stepKey = `continue|${pageId}|${step.position ?? ''}`;
+    // Reserve immediately so re-renders do not enqueue multiple submits.
+    if (h.continueAutoSubmitKey === stepKey || h.continueAutoSubmitKey === `sched:${stepKey}`) {
+      return;
+    }
+    h.continueAutoSubmitKey = `sched:${stepKey}`;
+
+    postFrame.push(() => {
+      if (!mounted()) return;
+      if (h.continueAutoSubmitKey !== `sched:${stepKey}`) return;
+      h.continueAutoSubmitKey = null;
+      void maybeAutoSubmitContinueStep(s);
+    });
   }
 
   /** `additional_nominee*`: toast only — submit button stays enabled. */
@@ -1699,16 +1967,22 @@ export function HomePage(props: Props) {
   }
 
   /** Primary submit text: strip trailing arrows/chevrons from API `buttonName` (avoids double-arrow UI). */
-  function primarySubmitLabel(opts: {isMobileStep: boolean; submitButton: AnyMap | null | undefined}): string {
-    if (opts.isMobileStep) return 'Submit';
-    let s = toStr(opts.submitButton?.buttonName ?? 'Submit').trim();
-    if (s.length === 0) s = 'Submit';
+  function primarySubmitLabel(opts: {
+    isMobileStep: boolean;
+    isEmailStep?: boolean;
+    submitButton: AnyMap | null | undefined;
+  }): string {
+    // Figma: mobile → Continue; email entry → Send OTP; else API/Continue
+    if (opts.isMobileStep) return 'Continue';
+    if (opts.isEmailStep) return 'Send OTP';
+    let s = toStr(opts.submitButton?.buttonName ?? 'Continue').trim();
+    if (s.length === 0) s = 'Continue';
     for (;;) {
       const t = s.replace(/[\s→➜➤▶›>]+$/, '');
       if (t === s || t.length === 0) break;
       s = t.trim();
     }
-    return s.length === 0 ? 'Submit' : s;
+    return s.length === 0 ? 'Continue' : s;
   }
 
   function isNomineeSubmitDisabled(position: string | null | undefined, pageLabel: string | null | undefined): boolean {
@@ -1917,10 +2191,28 @@ export function HomePage(props: Props) {
         name.toLowerCase().includes('email')) &&
       type === 'text';
 
+    const isSegmentsCb =
+      ((position ?? '').toLowerCase() === 'segments' || (pageLabel ?? '').toLowerCase() === 'segments') &&
+      type.toLowerCase() === 'checkbox';
+    const isFileFieldRow = type.toLowerCase() === 'file';
+
+    const isPanExportField =
+      lowerName.includes('pan') ||
+      lowerName.includes('dob') ||
+      lowerName.includes('birth') ||
+      lowerName === 'name' ||
+      lowerName === 'full_name' ||
+      lowerName.includes('father');
+
     return (
-      <View style={{paddingBottom: 20, alignItems: 'stretch'}}>
+      <View
+        style={{
+          paddingBottom: isSegmentsCb ? 10 : isFileFieldRow ? 0 : 24,
+          alignItems: 'stretch',
+          flex: isFileFieldRow ? 1 : undefined,
+        }}>
         <FormFieldWidget
-          key={name}
+          key={isPanExportField ? `${name}|pe${h.panExportUiEpoch}` : name}
           name={name}
           displayName={field.displayName ?? name}
           type={type}
@@ -1929,11 +2221,24 @@ export function HomePage(props: Props) {
           mandatory={field.mandatory === true}
           validation={field.validation}
           popupAfterSubmit={activeFields?.popupAfterSubmit as any[] | null | undefined}
-          value={coalesceFormFieldValue(
-            displayFormValue(name),
-            CF.resolveApiFieldSeedValue(field),
-            {type},
-          )}
+          value={
+            h.panExportDisplayOverride != null && name in h.panExportDisplayOverride
+              ? h.panExportDisplayOverride[name]
+              : coalesceFormFieldValue(
+                  displayFormValue(name),
+                  // Trading experience: never paint API defaultValue as selected (StockKart).
+                  (() => {
+                    const ln = name.toLowerCase();
+                    const ld = (toStrOrNull(field.displayName) ?? '').toLowerCase();
+                    const isTe =
+                      ln.includes('trading_experience') ||
+                      ln.includes('tradingexperience') ||
+                      ld.includes('trading experience');
+                    return isTe ? null : CF.resolveApiFieldSeedValue(field);
+                  })(),
+                  {type},
+                )
+          }
           onGoogleSignIn={handleGoogleSignIn}
           googleSignInLoading={h.googleSignInLoading}
           onChange={(n: string, v: any) => {
@@ -2005,6 +2310,16 @@ export function HomePage(props: Props) {
                 h.showMobileError = false;
               });
             }
+            const nLc = n.toLowerCase();
+            if (
+              (nLc === 'pan_number' || nLc === 'temp_pan_no' || nLc === 'pan_no') &&
+              (isPanKycStep(position, pageLabel) || KD.isDetailspanKycStep(position, pageLabel))
+            ) {
+              const panValue = toStr(v ?? '').trim().toUpperCase();
+              if (isValidIndianPan(panValue)) {
+                void maybeFetchPanExportData({pan: panValue});
+              }
+            }
           }}
           onBlur={(n: string) => {
             formNotifier.handleBlur(n, {position, pageLabel});
@@ -2012,6 +2327,18 @@ export function HomePage(props: Props) {
               const ifscValue = toStr(formNotifier.formData[n] ?? '');
               if (ifscValue.length === 11) {
                 void fetchBankDetailsByIfsc(ifscValue);
+              }
+            }
+            const nLc = n.toLowerCase();
+            const isPanNumberField =
+              nLc === 'pan_number' || nLc === 'temp_pan_no' || nLc === 'pan_no';
+            if (
+              isPanNumberField &&
+              (isPanKycStep(position, pageLabel) || KD.isDetailspanKycStep(position, pageLabel))
+            ) {
+              const panValue = toStr(formNotifier.formData[n] ?? '').trim().toUpperCase();
+              if (isValidIndianPan(panValue)) {
+                void maybeFetchPanExportData({pan: panValue});
               }
             }
           }}
@@ -2105,12 +2432,12 @@ export function HomePage(props: Props) {
     });
 
     // Add brokerage_plan for segments screen
-    let panPos = toStrOrNull(ctx?.position)?.toLowerCase() ?? '';
+    let panPos = typeof ctx?.position === 'string' ? ctx.position.toLowerCase() : '';
     let panLbl = toStrOrNull(ctx?.page?.data?.label)?.toLowerCase() ?? '';
     if (panPos.length === 0 || panLbl.length === 0) {
-      const workflow = isMap(s.fields) ? s.fields : null;
-      panPos = (toStrOrNull(workflow?.position) ?? panPos).toLowerCase();
-      panLbl = (toStrOrNull(workflow?.data?.label) ?? panLbl).toLowerCase();
+      const unauth = resolveUnauthWorkflowStep(isMap(s.fields) ? s.fields : null);
+      if (panPos.length === 0) panPos = unauth.position;
+      if (panLbl.length === 0) panLbl = unauth.pageLabel;
     }
     const pathSegment = getKycPostPathSegment(ctx);
     if (KD.isPanVerifyKycPostStep(panPos, pathSegment)) {
@@ -2131,22 +2458,14 @@ export function HomePage(props: Props) {
       }
     }
     const position = toStrOrNull(ctx?.position)?.toLowerCase() ?? null;
-    if (position === 'segments') {
-      // UI no longer exposes MTF / currency; keep payload aligned with backend.
-      // `brokerage_plan` is only sent when the user confirms via the dialog (non-empty in form).
+    if (position === 'segments' && widget.company.toLowerCase() === 'bpwealth') {
+      // Legacy BP Wealth card UI forced these; keep submit parity for that company only.
       data.mtf = false;
-      data.nse_currency = false;
-      data.bse_currency = false;
-      // Mandatory segments (live parity): always submitted as true.
-      data.nse_cash = true;
-      data.bse_cash = true;
-      data.mf = true;
-      // NSE SLBM is not selectable — always submit as false.
       data.nse_slbm = false;
     }
 
     // Only send fields for the active step — not entire accumulated formData.
-    if (fieldList != null && position !== 'segments') {
+    if (fieldList != null) {
       const filtered = FV.isNomineeExtendedUiStep(nomineePos, nomineeLbl)
         ? FV.buildNomineeKycPostV2Body({data, fields: fieldList})
         : CF.filterKycPostV2BodyForStep({
@@ -2210,18 +2529,18 @@ export function HomePage(props: Props) {
       const withAuth = isMap(s.fieldsWithAuth) ? s.fieldsWithAuth : null;
       const ctx = isMap(withAuth?.context) ? withAuth!.context : null;
 
-      let position = toStrOrNull(ctx?.position)?.toLowerCase() ?? '';
+      let position = typeof ctx?.position === 'string' ? ctx.position.toLowerCase() : '';
       let label = toStrOrNull(ctx?.page?.data?.label)?.toLowerCase() ?? '';
 
       if (position.length === 0 || label.length === 0) {
-        const workflow = isMap(s.fields) ? s.fields : null;
-        position = (toStrOrNull(workflow?.position) ?? position).toLowerCase();
-        label = (toStrOrNull(workflow?.data?.label) ?? label).toLowerCase();
+        const unauth = resolveUnauthWorkflowStep(isMap(s.fields) ? s.fields : null);
+        if (position.length === 0) position = unauth.position;
+        if (label.length === 0) label = unauth.pageLabel;
       }
 
       debugPrint(`[HomePage] _handleSubmit position=${position} label=${label}`);
 
-      const isMobileScreen = position === 'mobile' && label === 'mobile';
+      const isMobileScreen = position === 'mobile' || label === 'mobile';
       if (isMobileScreen) {
         if (!h.termsAccepted) {
           setState(() => {
@@ -2279,7 +2598,22 @@ export function HomePage(props: Props) {
     });
 
     try {
+      s.clearAuthError();
+
       const data = await prepareFormData(skipValidation);
+      // Mobile login: API expects only mobile_number (10 digits). Extra keys / wrong names break SMS.
+      const sendStep = submitValidationStep(s);
+      const sendPos = (sendStep.position ?? '').toLowerCase();
+      const sendLabel = (sendStep.pageLabel ?? '').toLowerCase();
+      const isMobileSend = sendPos === 'mobile' || sendLabel === 'mobile';
+      if (isMobileSend) {
+        const raw =
+          data.mobile_number ?? data.mobile ?? data.phone ?? formNotifier.formData.mobile_number ?? '';
+        const digits = toStr(raw).replace(/\D/g, '').slice(-10);
+        for (const k of Object.keys(data)) delete data[k];
+        data.mobile_number = digits;
+        h.persistedMobileDigitsForOtp = digits;
+      }
       debugPrint(`[HomePage] Form data (Send OTP): ${JSON.stringify(data)}`);
       const activeFields = getActiveFields(s);
       const fieldList = (activeFields?.fields as any[] | null | undefined) ?? [];
@@ -2292,6 +2626,136 @@ export function HomePage(props: Props) {
       const page = isMap(ctx?.page) ? ctx!.page : null;
       const saveFilesAPI = page?.saveFilesAPI === true;
       debugPrint(`[HomePage] _handleSubmit saveFilesAPI flag: ${saveFilesAPI}`);
+
+      // STOCKART web Send OTP = journey cookie + POST /{company}/{workflow}/kyc_post/mobile{step}
+      // then get-user for session access_token (pre–2-OTP-fix path).
+      if (isMobileSend) {
+        const digits = toStr(data.mobile_number).replace(/\D/g, '').slice(-10);
+        const pageStepId =
+          toStrOrNull(page?.id) ??
+          toStrOrNull((ctx as AnyMap | null | undefined)?.page?.id) ??
+          '1';
+        debugPrint(
+          `[HomePage] Mobile Send OTP via web kyc_post mobile=${digits} step=${pageStepId}`,
+        );
+        const startJourney = async (): Promise<string | null> => {
+          const token = await KycAPI.bootstrapJourneyAccessToken(
+            widget.company,
+            widget.workflowName,
+          );
+          // Journey JWT is only for Cookie/kyc_post — do not treat as logged-in session
+          // (that hides login titles when Send OTP fails).
+          if (token != null && token.length > 0) {
+            await StorageService.clearAuthTokens();
+            h.isAuthenticated = false;
+          }
+          return token;
+        };
+
+        let journeyToken = await startJourney();
+        if (journeyToken == null || journeyToken.length === 0) {
+          Fluttertoast.showToast({
+            msg: 'Could not start KYC session. Please try again.',
+            gravity: 'TOP',
+          });
+          if (mounted()) {
+            clearSubmitFreeze();
+            setState(() => {
+              h.submitLoading = false;
+              h.isAuthenticated = false;
+            });
+          }
+          return;
+        }
+        // Put journey token back only for the kyc_post Authorization/Cookie headers.
+        await StorageService.setAccessToken(journeyToken);
+
+        const postMobileKyc = () =>
+          KycAPI.submitMobileKycPostWeb({
+            company: widget.company,
+            workflowName: widget.workflowName,
+            mobileNumber: digits,
+            pageStepId,
+          });
+
+        let kycRes = await postMobileKyc();
+        debugPrint(
+          `[HomePage] web kyc_post status=${kycRes.statusCode} body=${kycRes.body.substring(0, 300)}`,
+        );
+        let kycBody: AnyMap | null = null;
+        try {
+          kycBody = decodeJsonMapOrNull(kycRes.body);
+        } catch (_) {
+          kycBody = null;
+        }
+        const isKycOk = (body: AnyMap | null, status: number) =>
+          status >= 200 &&
+          status < 300 &&
+          (body?.success === true || toStr(body?.message).toLowerCase() === 'working');
+        const isSessionOverlap = (body: AnyMap | null) => {
+          if (body == null) return false;
+          const msg = toStr(body.msg ?? body.message).toLowerCase();
+          return (
+            body.success === false &&
+            (msg.includes('session overlap') ||
+              msg.includes('another tab') ||
+              msg.includes('multiple tab') ||
+              body.redirect === true)
+          );
+        };
+
+        if (!isKycOk(kycBody, kycRes.statusCode) && isSessionOverlap(kycBody)) {
+          debugPrint('[HomePage] Session overlap on kyc_post — clear journey + retry once');
+          await KycAPI.clearJourneySession(widget.company, widget.workflowName);
+          h.isAuthenticated = false;
+          journeyToken = await startJourney();
+          if (journeyToken != null && journeyToken.length > 0) {
+            await StorageService.setAccessToken(journeyToken);
+            kycRes = await postMobileKyc();
+            debugPrint(
+              `[HomePage] web kyc_post retry status=${kycRes.statusCode} body=${kycRes.body.substring(0, 300)}`,
+            );
+            try {
+              kycBody = decodeJsonMapOrNull(kycRes.body);
+            } catch (_) {
+              kycBody = null;
+            }
+          }
+        }
+
+        if (!isKycOk(kycBody, kycRes.statusCode)) {
+          // Stay on login UI — drop journey JWT so title/subtitle stay visible.
+          await StorageService.clearAuthTokens();
+          const overlapMsg =
+            typeof kycBody?.msg === 'string'
+              ? kycBody.msg
+              : errorMessageFromResponse(kycRes.statusCode, kycRes.body);
+          Fluttertoast.showToast({
+            msg: isSessionOverlap(kycBody)
+              ? 'Previous session cleared. Please tap Send OTP again.'
+              : overlapMsg,
+            gravity: 'TOP',
+          });
+          if (mounted()) {
+            clearSubmitFreeze();
+            setState(() => {
+              h.submitLoading = false;
+              h.isAuthenticated = false;
+            });
+          }
+          return;
+        }
+        // kyc_post already sent the ONE SMS. Get a session token WITHOUT calling
+        // get-user(mobile_number) after clearing tokens — that fired a 2nd SMS.
+        debugPrint('[HomePage] Mobile kyc_post OK — session upgrade (no second SMS)');
+        const sessionRes = await sessionAfterMobileSmsKycPost({
+          journeyToken,
+          mobileDigits: digits,
+          store: s,
+        });
+        await handleSubmitResponse(sessionRes, s);
+        return;
+      }
 
       const endpoint = `/api/get-user/${widget.company}/${widget.workflowName}`;
       const fullUrl = `${EnvConfig.baseUrl}${endpoint}`;
@@ -2365,29 +2829,47 @@ export function HomePage(props: Props) {
         debugPrint('[HomePage] _handleSubmit Files uploaded successfully, continuing with form submission');
       }
 
-      if (hasFile && !saveFilesAPI) {
-        // Use multipart/form-data for file uploads (existing flow when saveFilesAPI=false)
-        const res = await ApiClient.postMultipart(async () => {
-          const fields: Record<string, string> = {};
-          const files: Array<{field: string; path: string; filename?: string; contentType?: string}> = [];
-          for (const [k, v] of Object.entries(data)) {
-            if (isPickedFile(v)) {
-              files.push({field: k, path: v.path, filename: v.name, contentType: v.mimeType});
-            } else if (typeof v === 'boolean') {
-              fields[k] = String(v);
-            } else if (v != null) {
-              fields[k] = toStr(v);
+      const postGetUser = async (): Promise<HttpResponse> => {
+        if (hasFile && !saveFilesAPI) {
+          return ApiClient.postMultipart(async () => {
+            const fields: Record<string, string> = {};
+            const files: Array<{field: string; path: string; filename?: string; contentType?: string}> = [];
+            for (const [k, v] of Object.entries(data)) {
+              if (isPickedFile(v)) {
+                files.push({field: k, path: v.path, filename: v.name, contentType: v.mimeType});
+              } else if (typeof v === 'boolean') {
+                fields[k] = String(v);
+              } else if (v != null) {
+                fields[k] = toStr(v);
+              }
             }
-          }
-          return {method: 'POST' as const, url: fullUrl, fields, files, headers: {}};
-        });
-        await handleSubmitResponse(res, s);
-      } else {
-        // Use JSON for non-file submissions (or after files uploaded separately)
+            return {method: 'POST' as const, url: fullUrl, fields, files, headers: {}};
+          });
+        }
         const headers = {'Content-Type': 'application/json'};
-        const res = await KycAPI.submitKyc(widget.company, widget.workflowName, data, headers);
-        await handleSubmitResponse(res, s);
+        return KycAPI.submitKyc(widget.company, widget.workflowName, data, headers);
+      };
+
+      let res = await postGetUser();
+      const bodyLower = res.body.toLowerCase();
+      const needsFreshSession =
+        res.statusCode === 401 ||
+        res.statusCode === 404 ||
+        bodyLower.includes('user not found') ||
+        bodyLower.includes('invalid token') ||
+        bodyLower.includes('token expired') ||
+        bodyLower.includes('unauthorized');
+      if (needsFreshSession) {
+        debugPrint(
+          `[HomePage] get-user failed (${res.statusCode}) — clearing tokens and retrying once for SMS`,
+        );
+        await StorageService.clearAuthTokens();
+        clearAuthenticatedStepCache();
+        s.clearAuthError();
+        res = await postGetUser();
       }
+
+      await handleSubmitResponse(res, s);
     } catch (e: any) {
       debugPrint(`[HomePage] Send OTP / Submit Exception: ${e}\n${e?.stack ?? ''}`);
       Fluttertoast.showToast({msg: toStr(e), gravity: 'TOP'});
@@ -2423,6 +2905,11 @@ export function HomePage(props: Props) {
     }
     try {
       if (res.statusCode >= 200 && res.statusCode < 300 && body?.success === true) {
+        const fpr = isMap(body.first_page_response) ? body.first_page_response : null;
+        const fprSpecial = fpr != null && isMap(fpr.special_json) ? fpr.special_json : null;
+        debugPrint(
+          `[HomePage] get-user first_page_response=${JSON.stringify(fpr)} special=${JSON.stringify(fprSpecial)} msg=${toStr(body.msg)}`,
+        );
         const ctxBeforeRefresh = isMap(s.fieldsWithAuth) && isMap(s.fieldsWithAuth.context) ? s.fieldsWithAuth.context : null;
         const submitPosition = toStrOrNull(ctxBeforeRefresh?.position)?.toLowerCase() ?? '';
         const submitLabel = toStrOrNull(ctxBeforeRefresh?.page?.data?.label)?.toLowerCase() ?? '';
@@ -2470,8 +2957,9 @@ export function HomePage(props: Props) {
             finishSubmitTransition({store: s, applyFreshStep: false});
             return;
           }
-          await clearCookiesAndRefresh();
-          Fluttertoast.showToast({msg: s.errorWithAuth ?? 'Session updated. Please continue.', gravity: 'TOP'});
+          const errMsg = s.errorWithAuth ?? 'Session updated. Please continue.';
+          await clearCookiesAndRefresh(s);
+          Fluttertoast.showToast({msg: errMsg, gravity: 'TOP'});
           finishSubmitTransition({store: s, applyFreshStep: false});
           return;
         }
@@ -2497,6 +2985,14 @@ export function HomePage(props: Props) {
           if (pos === 'mobile_otp') {
             applyPersistedMobileToForm();
             h.persistedEmailForOtp = null;
+            const sentTo = resolveMobileDigitsForOtpUi(formNotifier.formData);
+            Fluttertoast.showToast({
+              msg:
+                sentTo.length === 10
+                  ? `OTP sent to +91 ${sentTo.slice(0, 5)} ${sentTo.slice(5)}`
+                  : 'OTP sent',
+              gravity: 'TOP',
+            });
           } else if (pos === 'email_otp') {
             h.persistedMobileDigitsForOtp = null;
             applyPersistedEmailToForm();
@@ -2508,6 +3004,10 @@ export function HomePage(props: Props) {
           setState(() => {
             h.submitLoading = false;
           });
+          // Bridge `continue` page — auto-submit with loader (no form flash).
+          if (await maybeAutoSubmitContinueStep(s)) {
+            return;
+          }
           // Workflow still opens additional_nominee even with extra_nominee=No —
           // auto-advance those steps when product caps at 3 nominees.
           if (await maybeAutoSkipAdditionalNomineeForMaxThree(s)) {
@@ -2959,8 +3459,9 @@ export function HomePage(props: Props) {
         finishSubmitTransition({store: s, applyFreshStep: false});
         return;
       }
-      await clearCookiesAndRefresh();
-      Fluttertoast.showToast({msg: s.errorWithAuth ?? 'Session updated. Please continue.', gravity: 'TOP'});
+      const errMsg = s.errorWithAuth ?? 'Session updated. Please continue.';
+      await clearCookiesAndRefresh(s);
+      Fluttertoast.showToast({msg: errMsg, gravity: 'TOP'});
       finishSubmitTransition({store: s, applyFreshStep: false});
       return;
     }
@@ -2996,6 +3497,10 @@ export function HomePage(props: Props) {
       setState(() => {
         h.submitLoading = false;
       });
+      // Bridge `continue` page — auto-submit with loader (no form flash).
+      if (await maybeAutoSubmitContinueStep(s)) {
+        return;
+      }
       // Same as handleSubmitResponse: auto-skip additional_nominee when max-3 caps apply.
       if (await maybeAutoSkipAdditionalNomineeForMaxThree(s)) {
         return;
@@ -3036,18 +3541,18 @@ export function HomePage(props: Props) {
       const withAuth = isMap(s.fieldsWithAuth) ? s.fieldsWithAuth : null;
       const ctx = isMap(withAuth?.context) ? withAuth!.context : null;
 
-      let position = toStrOrNull(ctx?.position)?.toLowerCase() ?? '';
+      let position = typeof ctx?.position === 'string' ? ctx.position.toLowerCase() : '';
       let label = toStrOrNull(ctx?.page?.data?.label)?.toLowerCase() ?? '';
 
       if (position.length === 0 || label.length === 0) {
-        const workflow = isMap(s.fields) ? s.fields : null;
-        position = (toStrOrNull(workflow?.position) ?? position).toLowerCase();
-        label = (toStrOrNull(workflow?.data?.label) ?? label).toLowerCase();
+        const unauth = resolveUnauthWorkflowStep(isMap(s.fields) ? s.fields : null);
+        if (position.length === 0) position = unauth.position;
+        if (label.length === 0) label = unauth.pageLabel;
       }
 
       debugPrint(`[HomePage] _handleCommonSubmit position=${position} label=${label}`);
 
-      const isMobileScreen = position === 'mobile' && label === 'mobile';
+      const isMobileScreen = position === 'mobile' || label === 'mobile';
       if (isMobileScreen) {
         if (!h.termsAccepted) {
           setState(() => {
@@ -3151,6 +3656,21 @@ export function HomePage(props: Props) {
         data.select__dependency = selectDependency.length === 0 ? 'Self' : selectDependency;
         data.branch_reference_code = branchReferenceCode;
         data.pan_number1 = panNumber1;
+      }
+
+      // OTP verify: only send the OTP value — companion Edit fields (change_mobile / change_email)
+      // are for review-edit navigation, not kyc-post verify.
+      const isMobileOtpStep = currentPosition === 'mobile_otp' || lowerPath.startsWith('mobile_otp');
+      if (isMobileOtpStep || isEmailOtpStep) {
+        const otpKey =
+          Object.keys(data).find(k => {
+            const lk = k.toLowerCase();
+            return lk === 'otp' || lk.endsWith('_otp') || lk.startsWith('otp');
+          }) ?? 'otp';
+        const otpVal = data[otpKey];
+        for (const k of Object.keys(data)) delete data[k];
+        if (otpVal != null) data[otpKey] = otpVal;
+        debugPrint(`[HomePage] OTP verify trimmed body keys=${JSON.stringify(Object.keys(data))}`);
       }
 
       // DigiLocker: backend expects `save: true` on kyc-post-v2 (e.g. `/digilocker9`).
@@ -3668,9 +4188,227 @@ export function HomePage(props: Props) {
     }
   }
 
-  async function clearCookiesAndRefresh(): Promise<void> {
+  async function clearCookiesAndRefresh(s?: AppStore): Promise<void> {
     await StorageService.clearAll();
+    s?.clearAuthError();
     if (mounted()) void loadWorkflow();
+  }
+
+  function readFormPanNumber(): string {
+    const raw =
+      formNotifier.formData.pan_number ??
+      formNotifier.formData.temp_pan_no ??
+      formNotifier.formData.pan_no ??
+      '';
+    return toStr(raw).trim().toUpperCase();
+  }
+
+  function readFormPanDob(): string {
+    const raw =
+      formNotifier.formData.pan_dob_for_match ??
+      formNotifier.formData.pan_dob ??
+      formNotifier.formData.dob ??
+      formNotifier.formData.date_of_birth ??
+      '';
+    return toStr(raw).trim();
+  }
+
+  function isValidIndianPan(pan: string): boolean {
+    return /^[A-Z]{5}[0-9]{4}[A-Z]$/.test(pan.trim().toUpperCase());
+  }
+
+  /**
+   * When PAN verification fields were not auto-filled (DigiLocker / get-context),
+   * hit panapi export-data and fill PAN / DOB / name.
+   */
+  async function maybeFetchPanExportData(opts: {pan?: string | null; force?: boolean} = {}): Promise<void> {
+    if (!mounted()) return;
+    const step = submitValidationStep(store);
+    if (!isPanKycStep(step.position, step.pageLabel) && !KD.isDetailspanKycStep(step.position, step.pageLabel)) {
+      return;
+    }
+    if (h.panExportLoading) return;
+
+    let pan = (opts.pan ?? readFormPanNumber()).trim().toUpperCase();
+    if (!isValidIndianPan(pan)) {
+      const ud = CF.userDetailsDataMap(store.userDetails);
+      const fromUd = toStr(ud?.pan_number ?? ud?.temp_pan_no ?? '').trim().toUpperCase();
+      if (isValidIndianPan(fromUd)) pan = fromUd;
+    }
+    if (!isValidIndianPan(pan)) {
+      debugPrint('[HomePage] PAN export-data skipped — no valid PAN yet');
+      return;
+    }
+
+    const dobExisting = readFormPanDob();
+    const nameExisting = toStr(
+      formNotifier.formData.name ?? formNotifier.formData.full_name ?? formNotifier.formData.pan_name ?? '',
+    ).trim();
+    // Only call when PAN/DOB (or name) still missing — unless force.
+    if (!opts.force && dobExisting.length > 0 && nameExisting.length > 0 && readFormPanNumber().length === 10) {
+      debugPrint('[HomePage] PAN export-data skipped — PAN/DOB/name already present');
+      return;
+    }
+    if (!opts.force && h.panExportLastPan === pan && dobExisting.length > 0) {
+      return;
+    }
+
+    h.panExportLoading = true;
+    h.panExportLastPan = pan;
+    rerender();
+    try {
+      const result = await fetchPanExportData(pan);
+      if (!mounted() || result == null) return;
+
+      const fieldList = (getActiveFields(store)?.fields as any[] | null | undefined) ?? [];
+      const updates: AnyMap = {};
+
+      const isEmptyFormValue = (name: string): boolean => {
+        const cur = formNotifier.formData[name];
+        if (cur == null) return true;
+        const s = toStr(cur).trim();
+        if (s.length === 0) return true;
+        // API sometimes seeds the source key itself (`dob`, `name`) — treat as empty.
+        if (CF.looksLikePrepopulateSourceKey(s)) return true;
+        return false;
+      };
+
+      const putIfEmpty = (name: string, value: string): void => {
+        if (value.length === 0) return;
+        if (!isEmptyFormValue(name)) return;
+        updates[name] = value;
+      };
+
+      const isDobFieldName = (nl: string): boolean =>
+        nl.includes('dob') ||
+        nl.includes('date_of_birth') ||
+        nl.includes('birth_date') ||
+        nl === 'dob' ||
+        nl === 'reference_dob';
+
+      // Always write known keys (even if field list naming differs, submit body reads these).
+      putIfEmpty('pan_number', result.pan);
+      putIfEmpty('temp_pan_no', result.pan);
+      putIfEmpty('pan_no', result.pan);
+
+      // Date fields store ISO; UI formats to DD/MM/YYYY. Display override uses DD/MM.
+      const isoDob = (result.dobIso ?? '').trim();
+      const uiDob =
+        isoDob.length > 0
+          ? (KD.tryFormatKycDateValueAsDdMmYyyy(isoDob) ??
+            (() => {
+              const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(isoDob);
+              return m != null ? `${m[3]}/${m[2]}/${m[1]}` : isoDob;
+            })())
+          : '';
+      if (isoDob.length > 0) {
+        putIfEmpty('pan_dob_for_match', isoDob);
+        putIfEmpty('pan_dob', isoDob);
+        putIfEmpty('dob', isoDob);
+        putIfEmpty('date_of_birth', isoDob);
+        putIfEmpty('reference_dob', isoDob);
+      }
+
+      const nm =
+        result.fullName != null && result.fullName.trim().length > 0
+          ? result.fullName.trim().toUpperCase()
+          : '';
+      if (nm.length > 0) {
+        putIfEmpty('name', nm);
+        putIfEmpty('full_name', nm);
+        putIfEmpty('pan_name', nm);
+      }
+      if (result.fatherName != null && result.fatherName.trim().length > 0) {
+        putIfEmpty('father_name', result.fatherName.trim().toUpperCase());
+      }
+
+      // Map onto whatever names this step actually uses (API field list).
+      for (const f of fieldList) {
+        if (!isMap(f)) continue;
+        const name = toStrOrNull(f.name);
+        if (name == null || name.length === 0) continue;
+        const nl = name.toLowerCase();
+        if (!isEmptyFormValue(name)) continue;
+
+        if (
+          result.pan.length > 0 &&
+          (nl === 'pan_number' ||
+            nl === 'temp_pan_no' ||
+            nl === 'pan_no' ||
+            (nl.includes('pan') && !nl.includes('dob') && !nl.includes('name') && !nl.includes('father')))
+        ) {
+          updates[name] = result.pan;
+        } else if (isoDob.length > 0 && isDobFieldName(nl) && !nl.includes('format')) {
+          updates[name] = isoDob;
+        } else if (nm.length > 0 && (nl === 'name' || nl === 'full_name' || nl === 'pan_name' || nl.endsWith('_name'))) {
+          if (!nl.includes('father')) updates[name] = nm;
+        } else if (
+          result.fatherName != null &&
+          result.fatherName.trim().length > 0 &&
+          nl.includes('father')
+        ) {
+          updates[name] = result.fatherName.trim().toUpperCase();
+        }
+      }
+
+      const keys = Object.keys(updates);
+      if (keys.length === 0) {
+        debugPrint('[HomePage] PAN export-data: nothing to write (fields already filled or no matches)');
+        return;
+      }
+
+      try {
+        Keyboard.dismiss();
+      } catch (_) {}
+
+      // Same as IFSC auto-fill: write raw values + notify (avoid handleChange truncation).
+      formNotifier.applyExternalFormValues(updates);
+
+      // Display override: DOB as DD/MM/YYYY for the text box; other fields as stored.
+      const displayMap: Record<string, string> = {...(h.panExportDisplayOverride ?? {})};
+      for (const [k, v] of Object.entries(updates)) {
+        const kl = k.toLowerCase();
+        if (isDobFieldName(kl) && !kl.includes('format') && uiDob.length > 0) {
+          displayMap[k] = uiDob;
+        } else {
+          displayMap[k] = toStr(v);
+        }
+      }
+      h.panExportDisplayOverride = displayMap;
+      h.panExportUiEpoch += 1;
+      debugPrint(
+        `[HomePage] PAN export-data applied keys=[${keys.join(',')}] isoDob=${isoDob} uiDob=${uiDob} epoch=${h.panExportUiEpoch}`,
+      );
+      if (mounted()) rerender();
+      // Second tick beats any blur/commit race that cleared the DOB TextInput.
+      setTimeout(() => {
+        if (!mounted()) return;
+        h.panExportDisplayOverride = {...displayMap};
+        h.panExportUiEpoch += 1;
+        rerender();
+      }, 50);
+    } finally {
+      h.panExportLoading = false;
+      if (mounted()) rerender();
+    }
+  }
+
+  /** On PAN / detailspan step enter: fetch if PAN known but DOB missing. */
+  function schedulePanExportIfNeeded(s: AppStore): void {
+    const step = submitValidationStep(s);
+    if (!isPanKycStep(step.position, step.pageLabel) && !KD.isDetailspanKycStep(step.position, step.pageLabel)) {
+      h.panExportStepKey = null;
+      return;
+    }
+    const withAuth = isMap(s.fieldsWithAuth) ? s.fieldsWithAuth : null;
+    const pageId = toStrOrNull(withAuth?.context?.page?.id) ?? '';
+    const stepKey = `pan-export|${pageId}|${step.position ?? ''}`;
+    if (h.panExportStepKey === stepKey) return;
+    h.panExportStepKey = stepKey;
+    postFrame.push(() => {
+      if (!mounted()) return;
+      void maybeFetchPanExportData();
+    });
   }
 
   /** Fetch bank details by IFSC code and auto-fill bank fields */
@@ -3801,14 +4539,15 @@ export function HomePage(props: Props) {
     }
   }
 
-  async function handleLogout(): Promise<void> {
+  /** Clear local session + reload unauth workflow (works on login screen too). */
+  async function clearSessionAndRestart(opts: {callLogoutApi?: boolean} = {}): Promise<void> {
+    const callLogoutApi = opts.callLogoutApi !== false;
     const token = await StorageService.getAccessToken();
     setState(() => {
       h.logoutLoading = true;
     });
     try {
-      // Step 1: Call logout API
-      if (token != null) {
+      if (callLogoutApi && token != null) {
         try {
           await ApiClient.post('/api/user/logout', {headers: {Authorization: `Bearer ${token}`}});
           debugPrint('[HomePage] Logout API called successfully');
@@ -3817,21 +4556,17 @@ export function HomePage(props: Props) {
         }
       }
 
-      // Step 2: Clear all auth tokens and data
       await StorageService.clearAll();
       debugPrint('[HomePage] Tokens cleared');
       clearAuthenticatedStepCache();
-
-      // Post-logout: load get-workflow-details so the UI shows the API's current
-      // first step (e.g. mobile), not auto-SSO resume into mobile_otp.
       StorageService.setSsoAutoLoginEnabled(false);
       h.ssoAttempted = true;
       h.ssoInProgress = false;
-
-      // Step 3: Reset form state
+      h.isAuthenticated = false;
+      h.persistedMobileDigitsForOtp = null;
+      h.persistedEmailForOtp = null;
       formNotifier.resetForm();
 
-      // Step 4: Reset AppStore state
       const s = store;
       s.resetState();
 
@@ -3845,10 +4580,11 @@ export function HomePage(props: Props) {
       const listAfter = (activeAfter?.fields as any[] | null | undefined) ?? [];
       const flowAfter = activeAfter?.conditionalFlow as any[] | null | undefined;
       formNotifier.updateFields(listAfter, flowAfter, {fieldsWithAuth: s.fieldsWithAuth});
+      Fluttertoast.showToast({msg: 'Session cleared — enter mobile again', gravity: 'TOP'});
       rerender();
     } catch (e) {
-      debugPrint(`[HomePage] Logout error: ${e}`);
-      Fluttertoast.showToast({msg: 'Error during logout', gravity: 'TOP'});
+      debugPrint(`[HomePage] clearSessionAndRestart error: ${e}`);
+      Fluttertoast.showToast({msg: 'Error clearing session', gravity: 'TOP'});
     } finally {
       if (mounted()) {
         setState(() => {
@@ -3858,17 +4594,14 @@ export function HomePage(props: Props) {
     }
   }
 
+  async function handleLogout(): Promise<void> {
+    await clearSessionAndRestart({callLogoutApi: true});
+  }
 
   // ---------- WebView-return partial-loader helpers ----------
 
   function buildWebViewReturnLoaderContent(): React.ReactElement {
-    return (
-      <View style={{flex: 1, alignItems: 'center', justifyContent: 'center'}}>
-        <Spinner size={36} strokeWidth={3} color={KycTheme.primary} />
-        <View style={{height: 16}} />
-        <Text style={{fontSize: 14, fontWeight: '500', color: GREY_600, textAlign: 'center'}}>{h.returnFlowMessage}</Text>
-      </View>
-    );
+    return <Loader minimal />;
   }
 
   /** Header step label: sticky during submit, updates only when the next step is synced. */
@@ -3928,41 +4661,38 @@ export function HomePage(props: Props) {
     const refreshBusy = refreshBusyOverride || h.refreshLoading || (h.loadWorkflowActive && !h.ssoInProgress);
     const refreshDisabled = refreshBusy || h.logoutLoading;
 
+    // Trailing actions for green brand header (white icons — no white strip above logo).
+    void position;
     return (
-      <View style={{paddingLeft: 8, paddingTop: 4, paddingRight: 4}}>
-        <View style={{height: 48, alignItems: 'center', justifyContent: 'center'}}>
-          {position != null ? <View style={{paddingHorizontal: 96, alignSelf: 'stretch'}}>{buildHeaderPositionText(position)}</View> : null}
-          <View style={{position: 'absolute', right: 0, top: 0, bottom: 0, flexDirection: 'row', alignItems: 'center'}}>
-            <IconButton
-              disabled={refreshDisabled}
-              onPress={async () => {
-                if (onRefreshOverride != null) {
-                  s.clearAuthError();
-                  if (mounted()) {
-                    setState(() => {
-                      h.fatcaTaxResidencyMustPickNo = false;
-                    });
-                  }
-                  onRefreshOverride();
-                  return;
-                }
-                await refreshWorkflowFromHeader(s);
-              }}>
-              {refreshBusy ? (
-                <Spinner size={24} strokeWidth={2} color={KycTheme.primary} />
-              ) : (
-                <MaterialIcon name="refresh" size={24} color={KycTheme.textPrimary} />
-              )}
-            </IconButton>
-            <IconButton disabled={h.logoutLoading} onPress={() => void handleLogout()}>
-              {h.logoutLoading ? (
-                <Spinner size={24} strokeWidth={2} color={KycTheme.primary} />
-              ) : (
-                <MaterialIcon name="logout" size={24} color={KycTheme.textPrimary} />
-              )}
-            </IconButton>
-          </View>
-        </View>
+      <View style={{flexDirection: 'row', alignItems: 'center'}}>
+        <IconButton
+          disabled={refreshDisabled}
+          onPress={async () => {
+            if (onRefreshOverride != null) {
+              s.clearAuthError();
+              if (mounted()) {
+                setState(() => {
+                  h.fatcaTaxResidencyMustPickNo = false;
+                });
+              }
+              onRefreshOverride();
+              return;
+            }
+            await refreshWorkflowFromHeader(s);
+          }}>
+          {refreshBusy ? (
+            <Spinner size={22} strokeWidth={2} color="#FFFFFF" />
+          ) : (
+            <MaterialIcon name="refresh" size={22} color="#FFFFFF" />
+          )}
+        </IconButton>
+        <IconButton disabled={h.logoutLoading} onPress={() => void handleLogout()}>
+          {h.logoutLoading ? (
+            <Spinner size={22} strokeWidth={2} color="#FFFFFF" />
+          ) : (
+            <MaterialIcon name="logout" size={22} color="#FFFFFF" />
+          )}
+        </IconButton>
       </View>
     );
   }
@@ -4025,22 +4755,16 @@ export function HomePage(props: Props) {
   }): React.ReactElement {
     const friendly = friendlyApiErrorMessage(opts.message);
     return (
-      <View style={{flex: 1, backgroundColor: KycTheme.background}}>
-        <SafeAreaView style={{flex: 1}}>
-          <View style={{flex: 1, alignItems: 'stretch'}}>
-            {opts.isAuthenticated ? buildAuthenticatedHeaderActions(opts.store) : null}
-            <View style={{flex: 1}}>
-              <KycLayout
-                title="Unable to load"
-                stepperSteps={null}
-                stepperIndex={null}
-                skipScaffold
-                showDocumentsSection={false}>
-                {buildApiErrorRetryContent(opts.store, {message: friendly, onRetry: opts.onRetry})}
-              </KycLayout>
-            </View>
-          </View>
-        </SafeAreaView>
+      <View style={{flex: 1, backgroundColor: KycTheme.white}}>
+        <KycLayout
+          title="Unable to load"
+          stepperSteps={null}
+          stepperIndex={null}
+          skipScaffold
+          trailing={opts.isAuthenticated ? buildAuthenticatedHeaderActions(opts.store) : undefined}
+          showDocumentsSection={false}>
+          {buildApiErrorRetryContent(opts.store, {message: friendly, onRetry: opts.onRetry})}
+        </KycLayout>
       </View>
     );
   }
@@ -4297,12 +5021,12 @@ export function HomePage(props: Props) {
   function runPersonalDetailsBpWealthPipeline(s: AppStore, fieldList: any[]): void {
     if (!isBpWealthCompany()) return;
     const ctx = isMap(s.fieldsWithAuth) && isMap(s.fieldsWithAuth.context) ? s.fieldsWithAuth.context : null;
-    let position = toStrOrNull(ctx?.position)?.toLowerCase() ?? '';
+    let position = typeof ctx?.position === 'string' ? ctx.position.toLowerCase() : '';
     let pageLabel = toStrOrNull(ctx?.page?.data?.label)?.toLowerCase() ?? '';
     if (position.length === 0 || pageLabel.length === 0) {
-      const workflow = isMap(s.fields) ? s.fields : null;
-      position = (toStrOrNull(workflow?.position) ?? '').toLowerCase();
-      pageLabel = (toStrOrNull(workflow?.data?.label) ?? '').toLowerCase();
+      const unauth = resolveUnauthWorkflowStep(isMap(s.fields) ? s.fields : null);
+      if (position.length === 0) position = unauth.position;
+      if (pageLabel.length === 0) pageLabel = unauth.pageLabel;
     }
     const isPersonalDetails = position === 'personal_details' || pageLabel === 'personal_details';
     if (!isPersonalDetails) return;
@@ -4858,6 +5582,19 @@ export function HomePage(props: Props) {
       pageLabel,
       ctx: opts.ctx,
     };
+    const isSegmentsTwoCol =
+      (position ?? '').toLowerCase() === 'segments' || (pageLabel ?? '').toLowerCase() === 'segments';
+    const posLc = (position ?? '').toLowerCase();
+    const labelLc = (pageLabel ?? '').toLowerCase();
+    const isUploadDocsStep =
+      posLc.includes('upload') ||
+      labelLc.includes('upload') ||
+      posLc.includes('document') ||
+      labelLc.includes('document') ||
+      posLc.includes('sign') ||
+      labelLc.includes('cheque');
+    const isFileField = (f: AnyMap): boolean => (toStrOrNull(f.type) ?? '').toLowerCase() === 'file';
+    const isCheckboxField = (f: AnyMap): boolean => (toStrOrNull(f.type) ?? '').toLowerCase() === 'checkbox';
     const rows: React.ReactNode[] = [];
     let idx = 0;
     while (idx < visibleFieldsForDisplay.length) {
@@ -4904,6 +5641,41 @@ export function HomePage(props: Props) {
         );
         continue;
       }
+
+      // Upload Documents (Figma): pair consecutive file fields into a 2×2 grid.
+      if (isUploadDocsStep && isFileField(fieldMap)) {
+        const pair: AnyMap[] = [fieldMap];
+        const next = visibleFieldsForDisplay[idx + 1];
+        if (isMap(next) && isFileField(next as AnyMap)) {
+          pair.push({...(next as AnyMap)});
+          idx += 2;
+        } else {
+          idx += 1;
+        }
+        const pairKey = pair.map(p => toStrOrNull(p.name) ?? '').join('-');
+        rows.push(
+          <View
+            key={`upload-grid-${pairKey}-${idx}`}
+            style={{flexDirection: 'row', alignItems: 'stretch', marginBottom: 12}}>
+            {pair.map((p, col) => (
+              <View
+                key={`upload-cell-${toStrOrNull(p.name) ?? col}`}
+                style={{flex: 1, paddingRight: col === 0 && pair.length > 1 ? 6 : 0, paddingLeft: col === 1 ? 6 : 0}}>
+                {buildFormFieldRow({field: p, ...rowArgs})}
+              </View>
+            ))}
+            {pair.length === 1 ? <View style={{flex: 1}} /> : null}
+          </View>,
+        );
+        continue;
+      }
+
+      // Segments: option checkboxes → SegmentsSelection; PEP → Declarations (after Segments).
+      if (isSegmentsTwoCol && isCheckboxField(fieldMap)) {
+        idx += 1;
+        continue;
+      }
+
       rows.push(
         <React.Fragment key={`seq-row-${toStrOrNull(fieldMap.name) ?? ''}-${idx}`}>
           {buildFormFieldRow({field: fieldMap, ...rowArgs})}
@@ -4926,7 +5698,7 @@ export function HomePage(props: Props) {
     const withAuth = isMap(s.fieldsWithAuth) ? s.fieldsWithAuth : null;
     const ctx: AnyMap | null = contextForUi(s) ?? (isMap(withAuth?.context) ? withAuth!.context : null);
 
-    let position: string | null = toStrOrNull(ctx?.position)?.toLowerCase() ?? null;
+    let position: string | null = typeof ctx?.position === 'string' ? ctx.position.toLowerCase() : null;
     let pageLabel: string | null = toStrOrNull(ctx?.page?.data?.label)?.toLowerCase() ?? null;
 
     // Fallback for unauthenticated flow where context may be null:
@@ -4935,13 +5707,21 @@ export function HomePage(props: Props) {
       if (isMidAuthenticatedJourney(s) && (h.cachedPosition ?? '').length > 0) {
         position = h.cachedPosition!.toLowerCase();
       } else {
-        const workflow = isMap(s.fields) ? s.fields : null;
-        position = (toStrOrNull(workflow?.position) ?? position ?? '').toLowerCase();
-        pageLabel = (toStrOrNull(workflow?.data?.label) ?? pageLabel ?? '').toLowerCase();
+        const unauth = resolveUnauthWorkflowStep(isMap(s.fields) ? s.fields : null);
+        if (position == null || position.length === 0) position = unauth.position;
+        if (pageLabel == null || pageLabel.length === 0) pageLabel = unauth.pageLabel;
       }
     }
 
     debugPrint(`[HomePage] _buildForm position=${position} pageLabel=${pageLabel}`);
+
+    // PAN verify / detailspan: if PAN+DOB were not auto-filled, hit panapi export-data.
+    if (isPanKycStep(position, pageLabel) || KD.isDetailspanKycStep(position, pageLabel)) {
+      schedulePanExportIfNeeded(s);
+    } else {
+      if (h.panExportStepKey != null) h.panExportStepKey = null;
+      if (h.panExportDisplayOverride != null) h.panExportDisplayOverride = null;
+    }
 
     // Mobile T&C: auto-tick once when this step is shown.
     if (position === 'mobile' || pageLabel === 'mobile') {
@@ -4999,25 +5779,25 @@ export function HomePage(props: Props) {
 
     const isSegmentsScreen = position === 'segments';
 
-    if (isSegmentsScreen) {
-      const pageId = toStrOrNull(ctx?.page?.id) ?? '';
-      const stepKey = `${position ?? ''}|${pageId}`;
-      if (stepKey !== h.segmentsBrokerageStepKey) {
-        h.segmentsBrokerageStepKey = stepKey;
-        postFrame.push(() => {
-          if (!mounted()) return;
-          if (h.segmentsBrokerageStepKey !== stepKey) return;
-          h.segmentsBrokerageUserConfirmed = false;
-          const bpv = formNotifier.formData.brokerage_plan;
-          const bp = bpv != null ? toStr(bpv).trim() : '';
-          if (bp.length > 0) {
-            formNotifier.handleChange('brokerage_plan', '');
-          }
-          rerender();
-        });
-      }
-    } else {
-      if (h.segmentsBrokerageStepKey != null) {
+    if (kShowViewBrokeragePlan) {
+      if (isSegmentsScreen) {
+        const pageId = toStrOrNull(ctx?.page?.id) ?? '';
+        const stepKey = `${position ?? ''}|${pageId}`;
+        if (stepKey !== h.segmentsBrokerageStepKey) {
+          h.segmentsBrokerageStepKey = stepKey;
+          postFrame.push(() => {
+            if (!mounted()) return;
+            if (h.segmentsBrokerageStepKey !== stepKey) return;
+            h.segmentsBrokerageUserConfirmed = false;
+            const bpv = formNotifier.formData.brokerage_plan;
+            const bp = bpv != null ? toStr(bpv).trim() : '';
+            if (bp.length > 0) {
+              formNotifier.handleChange('brokerage_plan', '');
+            }
+            rerender();
+          });
+        }
+      } else if (h.segmentsBrokerageStepKey != null) {
         h.segmentsBrokerageStepKey = null;
         postFrame.push(() => {
           if (!mounted()) return;
@@ -5027,10 +5807,26 @@ export function HomePage(props: Props) {
       }
     }
 
-    // Segment defaults — never call handleChange during build (causes freeze).
-    // Mandatory segments (NSE/BSE cash, MF) are shown ticked + locked for every company, so they
-    // must also be present in formData (else validation says "NSE CASH is required").
-    // FO defaults / SLBM-off stay BP Wealth only.
+    // Cache otpLength from Send-OTP fields while they are on-screen (email.otpLength → email_otp).
+    for (const f of fieldList) {
+      if (!isMap(f)) continue;
+      const rawLen = f.otpLength ?? f.otp_length;
+      if (rawLen == null || toStr(rawLen).trim().length === 0) continue;
+      const n = intTryParse(toStr(rawLen).trim());
+      if (n == null || n < 4 || n > 8) continue;
+      const target = toStrOrNull(f.otpField ?? f.otp_field);
+      if (target != null && target.length > 0) {
+        h.cachedOtpLengthByTarget[target.toLowerCase()] = n;
+      }
+      const fname = toStrOrNull(f.name);
+      if (fname != null && fname.length > 0) {
+        h.cachedOtpLengthByTarget[fname.toLowerCase()] = n;
+      }
+    }
+
+    // Segment defaults from get-context only (e.g. declaration checkboxes defaultValue=true).
+    // Do not force NSE/BSE/MF on — web STOCKART shows unchecked segment boxes until the user picks.
+    // Trading experience: never keep API defaultValue selection (StockKart = nothing selected).
     if (isSegmentsScreen) {
       const pageId = toStrOrNull(ctx?.page?.id) ?? '';
       const defaultsStepKey = `${position ?? ''}|${pageId}`;
@@ -5039,23 +5835,39 @@ export function HomePage(props: Props) {
         postFrame.push(() => {
           if (!mounted()) return;
           if (h.segmentsBpDefaultsStepKey !== defaultsStepKey) return;
-          const mandatorySegmentKeys = ['nse_cash', 'bse_cash', 'mf'];
-          const optionalDefaultKeys = ['nse_fo', 'bse_fo'];
           let didApplyDefaults = false;
-          for (const key of mandatorySegmentKeys) {
-            if (formNotifier.formData[key] !== true) {
-              formNotifier.handleChange(key, true);
+          for (const f of fieldList) {
+            if (!isMap(f)) continue;
+            const name = toStrOrNull(f.name);
+            if (name == null) continue;
+            const type = (toStrOrNull(f.type) ?? '').toLowerCase();
+            const n = name.toLowerCase();
+            const d = (toStrOrNull(f.displayName) ?? '').toLowerCase();
+            const isTe =
+              n.includes('trading_experience') ||
+              n.includes('tradingexperience') ||
+              d.includes('trading experience');
+            if (isTe) {
+              // StockKart: never land with a pre-selected trading experience chip.
+              const cur = formNotifier.formData[name];
+              const curStr = cur == null ? '' : toStr(cur).trim();
+              if (curStr.length > 0) {
+                formNotifier.handleChange(name, '', {
+                  type: toStrOrNull(f.type) ?? type,
+                  validationType: toStrOrNull(f.validation),
+                });
+                didApplyDefaults = true;
+              }
+              continue;
+            }
+            if (formNotifier.formData[name] != null) continue;
+            if (type !== 'checkbox') continue;
+            if (f.defaultValue === true || f.defaultValue === 'true' || f.defaultValue === 1) {
+              formNotifier.handleChange(name, true, {type: 'checkbox', validationType: toStrOrNull(f.validation)});
               didApplyDefaults = true;
             }
           }
           if (widget.company.toLowerCase() === 'bpwealth') {
-            for (const key of optionalDefaultKeys) {
-              if (formNotifier.formData[key] == null) {
-                formNotifier.handleChange(key, true);
-                didApplyDefaults = true;
-              }
-            }
-            // NSE SLBM: always unchecked and non-selectable.
             if (formNotifier.formData.nse_slbm !== false) {
               formNotifier.handleChange('nse_slbm', false);
               didApplyDefaults = true;
@@ -5063,6 +5875,7 @@ export function HomePage(props: Props) {
           }
           if (didApplyDefaults) {
             debugPrint(`[HomePage] Applied segment defaults for ${widget.company}`);
+            rerender();
           }
         });
       }
@@ -5070,72 +5883,7 @@ export function HomePage(props: Props) {
       h.segmentsBpDefaultsStepKey = null;
     }
 
-    // Show segments selection UI for segments screen
-    if (isSegmentsScreen) {
-      const planV = formNotifier.formData.brokerage_plan;
-      const hasPlanNow = h.segmentsBrokerageUserConfirmed && (planV != null ? toStr(planV).trim().length > 0 : false);
-      return (
-        <View
-          style={{
-            marginHorizontal: 12,
-            marginVertical: 16,
-            paddingLeft: KycTheme.spacing3xl,
-            paddingTop: KycTheme.spacing2xl,
-            paddingRight: KycTheme.spacing3xl,
-            paddingBottom: KycTheme.spacing2xl,
-            backgroundColor: KycTheme.surface,
-            borderRadius: 18,
-            borderWidth: 1,
-            borderColor: KycTheme.border,
-            ...KycTheme.cardShadow,
-          }}>
-          <SegmentsSelection
-            formData={formNotifier.formData}
-            onChange={(name: string, value: any) => {
-              if (name === 'nse_cash' || name === 'bse_cash' || name === 'mf') {
-                if (value !== true) return;
-              }
-              if (name === 'nse_slbm') {
-                return;
-              }
-              formNotifier.handleChange(name, value);
-            }}
-            onViewBrokeragePlan={() => {
-              h.brokeragePlanDialogVisible = true;
-              rerender();
-            }}
-            onSubmit={() => {
-              if (h.submitLoading) return;
-              // Locked (always ticked) segments must be in formData before validation.
-              for (const key of ['nse_cash', 'bse_cash', 'mf']) {
-                if (formNotifier.formData[key] !== true) {
-                  formNotifier.handleChange(key, true);
-                }
-              }
-              const pv = formNotifier.formData.brokerage_plan;
-              const hasPlan = h.segmentsBrokerageUserConfirmed && (pv != null ? toStr(pv).trim().length > 0 : false);
-              if (!hasPlan) {
-                Fluttertoast.showToast({
-                  msg: 'Please select a brokerage plan to continue',
-                  gravity: 'TOP',
-                  backgroundColor: MaterialColors.orangeShade700,
-                  textColor: '#FFFFFF',
-                });
-                return;
-              }
-
-              if (isAuth) {
-                void handleCommonSubmit(false);
-              } else {
-                void handleSubmit(false);
-              }
-            }}
-            submitLoading={h.submitLoading}
-            hasBrokeragePlanSelected={hasPlanNow}
-          />
-        </View>
-      );
-    }
+    // Segments: Figma 2×2 cards (SegmentsSelection); other fields still render as widgets.
     const visibleFields = fieldList.filter(f => {
       if (!isMap(f)) return false;
       const name = toStrOrNull(f.name);
@@ -5152,6 +5900,50 @@ export function HomePage(props: Props) {
 
       return show;
     });
+    const isSegmentsTradingExperienceField = (f: AnyMap): boolean => {
+      const n = (toStrOrNull(f.name) ?? '').toLowerCase();
+      const d = (toStrOrNull(f.displayName) ?? '').toLowerCase();
+      return n.includes('trading_experience') || n.includes('tradingexperience') || d.includes('trading experience');
+    };
+    const segmentOptionFields = isSegmentsScreen
+      ? visibleFields.filter(f => isMap(f) && isSegmentOptionCheckboxField(f as AnyMap))
+      : [];
+    // StockKart: declaration checkboxes (PEP / FATCA / ECN / …) under Declarations — not Segments.
+    const segmentDeclarationFields = isSegmentsScreen
+      ? visibleFields.filter(f => {
+          if (!isMap(f)) return false;
+          const fm = f as AnyMap;
+          if ((toStrOrNull(fm.type) ?? '').toLowerCase() !== 'checkbox') return false;
+          const n = (toStrOrNull(fm.name) ?? '').toLowerCase();
+          if (n.length === 0 || n.includes('brokerage')) return false;
+          // Any non-product checkbox on this step belongs under Declarations.
+          return !isSegmentOptionCheckboxField(fm);
+        })
+      : [];
+    const segmentOptionKeys = new Set(
+      segmentOptionFields
+        .map(f => (toStrOrNull((f as AnyMap).name) ?? '').toLowerCase())
+        .filter(k => k.length > 0),
+    );
+    const segmentDeclarationKeys = new Set(
+      segmentDeclarationFields
+        .map(f => (toStrOrNull((f as AnyMap).name) ?? '').toLowerCase())
+        .filter(k => k.length > 0),
+    );
+
+    if (isSegmentsScreen) {
+      debugPrint(
+        `[HomePage] segments visible=${visibleFields.length}/${fieldList.length} cardFields=${JSON.stringify(
+          [...segmentOptionKeys],
+        )} names=${JSON.stringify(
+          visibleFields.map(f => toStrOrNull(isMap(f) ? f.name : null)).filter(Boolean),
+        )} hiddenByFlow=${JSON.stringify(
+          Object.entries(formNotifier.fieldVisibility)
+            .filter(([, v]) => v === false)
+            .map(([k]) => k),
+        )}`,
+      );
+    }
 
     const pageId = toStrOrNull(ctx?.page?.id);
     const pickedOtpField = pickOtpFieldForContext(visibleFields, position, pageId);
@@ -5169,10 +5961,29 @@ export function HomePage(props: Props) {
     const isMobileOtpScreen = position === 'mobile_otp';
     const isEmailOtpScreen = position === 'email_otp';
 
+    const isMobileLoginScreen =
+      (position === 'mobile' || pageLabel === 'mobile') && !isMobileOtpScreen;
+    const isEmailLoginScreen =
+      (position === 'email' ||
+        position === 'emailid' ||
+        position === 'email_id' ||
+        pageLabel === 'email') &&
+      !isEmailOtpScreen;
+
     const visibleFieldsForDisplay = visibleFields.filter(f => {
       if (!isMap(f)) return false;
 
+      // Login / mobile-entry: never show OTP digit boxes (only the phone field).
+      if (isMobileLoginScreen && isOtpFormField(f)) {
+        return false;
+      }
+      // Login / email-entry: never show OTP digit boxes.
+      if (isEmailLoginScreen && isOtpFormField(f)) {
+        return false;
+      }
+
       // On mobile_otp screen: hide mobile number inputs, keep OTP fields (e.g. otp_nom).
+      // While Change→edit is open, also hide OTP boxes (edit card replaces them).
       if (isMobileOtpScreen && !isOtpFormField(f)) {
         const fieldName = (toStrOrNull(f.name) ?? '').toLowerCase();
         if (
@@ -5186,7 +5997,6 @@ export function HomePage(props: Props) {
           return false;
         }
       }
-
       // On email_otp screen: HIDE email input field (OTP only; no email field below)
       if (isEmailOtpScreen) {
         const fieldName = (toStrOrNull(f.name) ?? '').toLowerCase();
@@ -5214,9 +6024,24 @@ export function HomePage(props: Props) {
         return false;
       }
 
+      // Segments: hide option checkboxes (SegmentsSelection) + PEP (Declarations after Segments)
+      if (isSegmentsScreen) {
+        const key = (toStrOrNull(f.name) ?? '').toLowerCase();
+        if (segmentOptionKeys.has(key) || segmentDeclarationKeys.has(key)) return false;
+      }
+
       // Baaki sab fields (including reenter_account_number) dikhao
       return true;
     });
+
+    // Segments sequence: Trading experience first, then (Segments UI), then Declarations.
+    if (isSegmentsScreen) {
+      visibleFieldsForDisplay.sort((a, b) => {
+        const aTe = isMap(a) && isSegmentsTradingExperienceField(a as AnyMap) ? 0 : 1;
+        const bTe = isMap(b) && isSegmentsTradingExperienceField(b as AnyMap) ? 0 : 1;
+        return aTe - bTe;
+      });
+    }
 
     // Sequence: OTP field pahle dikhao, phir baaki fields
     if (otpField != null) {
@@ -5274,13 +6099,17 @@ export function HomePage(props: Props) {
       }
     }
 
-    // Generic submit button: sirf tab dikhao jab OTP field nahi hai
-    // Agar OTP field hai (chahe kitni bhi aur fields ho), sirf OtpVerifySection ka "Verify OTP" button use hoga
-    const showGenericSubmit = otpField == null;
+    // Generic submit: hide when OTP card or SegmentsSelection owns the CTA
+    const showGenericSubmit = otpField == null && !isSegmentsScreen;
     const isOnboardingAuth = isOnboardingAuthStep(position, pageLabel);
     const hideOnboardingFooter = kHideOnboardingFormFooter && isOnboardingAuth;
     const showSecurityFooter = !hideOnboardingFooter;
     const isMobileStep = position === 'mobile' || pageLabel === 'mobile';
+    const isEmailStep =
+      position === 'email' ||
+      position === 'emailid' ||
+      position === 'email_id' ||
+      pageLabel === 'email';
     const isNomineeStep = FV.isNomineeKycStep(position, pageLabel);
     const addingNominee = isNomineeStep && FV.isAddNomineeSelectedYes(formNotifier.formData);
     const nomineeBlocksSubmit = isNomineeSubmitDisabled(position, pageLabel);
@@ -5288,7 +6117,11 @@ export function HomePage(props: Props) {
       isPersonalDetailsStep(position, pageLabel) &&
       (h.fatcaTaxResidencyMustPickNo || fatcaTaxResidencyYesFields(fieldList).length > 0);
     const submitCtaDisabled =
-      h.submitLoading || h.ssoInProgress || fatcaBlocksSubmit || isSendOtpDisabled(position) || nomineeBlocksSubmit;
+      h.submitLoading ||
+      h.ssoInProgress ||
+      fatcaBlocksSubmit ||
+      isSendOtpDisabled(position, pageLabel) ||
+      nomineeBlocksSubmit;
 
     const rowsArgs = {
       visibleFieldsForDisplay,
@@ -5310,14 +6143,11 @@ export function HomePage(props: Props) {
 
     return (
       <View
-        // No outer margin so width matches "Documents to keep Handy" card
+        // Figma Mobile Individual: flat white body (no bordered card)
         style={{
-          padding: isMobileStep ? 20 : KycTheme.spacing2xl,
+          paddingHorizontal: 0,
+          paddingVertical: 0,
           backgroundColor: KycTheme.surface,
-          borderRadius: KycTheme.radiusLg,
-          borderWidth: 1,
-          borderColor: KycTheme.border,
-          ...KycTheme.cardShadow,
         }}>
         <View style={{alignItems: 'stretch'}}>
           {isPanKycStep(position, pageLabel) && h.panStepApiFeedback.trim().length > 0 ? (
@@ -5349,7 +6179,77 @@ export function HomePage(props: Props) {
               <View style={{height: 16}} />
             </>
           ) : null}
-          {formRows}
+          {/* Segments page order: Trading experience → Segments → Declarations → Continue */}
+          {isSegmentsScreen ? (
+            <>
+              {formRows}
+              {formRows.length > 0 ? <View style={{height: 28}} /> : null}
+              <SegmentsSelection
+                fields={segmentOptionFields as AnyMap[]}
+                formData={formNotifier.formData}
+                onChange={(name, value) => {
+                  formNotifier.handleChange(name, value, {type: 'checkbox'});
+                  rerender();
+                }}
+                onViewBrokeragePlan={
+                  kShowViewBrokeragePlan
+                    ? () => {
+                        h.brokeragePlanDialogVisible = true;
+                        rerender();
+                      }
+                    : null
+                }
+                hasBrokeragePlanSelected={
+                  !kShowViewBrokeragePlan ||
+                  h.segmentsBrokerageUserConfirmed ||
+                  toStr(formNotifier.formData.brokerage_plan).trim().length > 0
+                }
+                showContinue={false}
+              />
+              {segmentDeclarationFields.length > 0 ? (
+                <View style={{marginTop: 28}}>
+                  <SegmentsSelection
+                    fields={segmentDeclarationFields as AnyMap[]}
+                    formData={formNotifier.formData}
+                    onChange={(name, value) => {
+                      formNotifier.handleChange(name, value, {type: 'checkbox'});
+                      rerender();
+                    }}
+                    showContinue={false}
+                    sectionTitle="Declarations"
+                  />
+                </View>
+              ) : null}
+              <View style={{height: 28}} />
+              <ElevatedButton
+                fullWidth
+                minHeight={54}
+                paddingVertical={16}
+                paddingHorizontal={20}
+                borderRadius={12}
+                trailingArrow={!submitCtaDisabled && !h.submitLoading}
+                arrowColor={KycTheme.brandAccent}
+                loading={h.submitLoading}
+                label="Continue"
+                backgroundColor={submitCtaDisabled ? KycTheme.buttonDisabledPurple : KycTheme.primary}
+                disabledBackgroundColor={KycTheme.buttonDisabledPurple}
+                onPress={
+                  submitCtaDisabled
+                    ? null
+                    : () => {
+                        debugPrint(`[HomePage] Segments Continue clicked! isAuth=${isAuth}`);
+                        if (isAuth) {
+                          void handleCommonSubmit(false);
+                        } else {
+                          void handleSubmit(false);
+                        }
+                      }
+                }
+              />
+            </>
+          ) : (
+            formRows
+          )}
           {nomineeOptOutOtp && pickedOtpField != null ? (
             <>
               <View style={{height: 4}} />
@@ -5365,9 +6265,9 @@ export function HomePage(props: Props) {
           {/* Terms & Conditions and Aadhaar note (mobile login step only) */}
           {isMobileStep ? (
             <>
-              <View style={{height: 15}} />
-              {/* Custom checkbox + clickable Terms and Conditions */}
-              <View style={{flexDirection: 'row', alignItems: 'center'}}>
+              <View style={{height: 20}} />
+              {/* Groww-style consent row + 1FC Terms popover */}
+              <View style={{flexDirection: 'row', alignItems: 'flex-start'}}>
                 <Pressable
                   onPress={() =>
                     setState(() => {
@@ -5376,39 +6276,60 @@ export function HomePage(props: Props) {
                     })
                   }
                   hitSlop={8}
-                  style={{padding: 2}}>
+                  style={{paddingTop: 1, paddingRight: 2}}>
                   <View
                     style={{
-                      width: 18,
-                      height: 18,
+                      width: 22,
+                      height: 22,
                       backgroundColor: h.termsAccepted ? KycTheme.primary : 'transparent',
-                      borderRadius: 3,
-                      borderWidth: 1.5,
-                      borderColor: h.termsAccepted ? KycTheme.primary : KycTheme.border,
+                      borderRadius: 5,
+                      borderWidth: h.termsAccepted ? 0 : 1.5,
+                      borderColor: KycTheme.border,
                       alignItems: 'center',
                       justifyContent: 'center',
                     }}>
-                    {h.termsAccepted ? <MaterialIcon name="check" size={13} color="#FFFFFF" /> : null}
+                    {h.termsAccepted ? <MaterialIcon name="check" size={14} color="#FFFFFF" /> : null}
                   </View>
                 </Pressable>
-                <View style={{width: 8}} />
-                <Pressable
-                  style={{flex: 1}}
-                  onPress={() =>
-                    setState(() => {
-                      h.termsAccepted = !h.termsAccepted;
-                      if (h.termsAccepted) h.showTermsError = false;
-                    })
-                  }>
-                  <Text style={{fontSize: 12, color: KycTheme.textPrimary, lineHeight: 12 * 1.25}}>
-                    Please accept the{' '}
-                    <Text
-                      style={{color: KycTheme.primary, fontWeight: '600', textDecorationLine: 'underline'}}
-                      onPress={() => showTermsModal()}>
-                      Terms and Conditions
+                <View style={{width: 12}} />
+                <View
+                  ref={termsLinkRef}
+                  collapsable={false}
+                  style={{flex: 1, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center'}}>
+                  <Pressable
+                    onPress={() =>
+                      setState(() => {
+                        h.termsAccepted = !h.termsAccepted;
+                        if (h.termsAccepted) h.showTermsError = false;
+                      })
+                    }>
+                    <Text style={{fontSize: 14, color: KycTheme.textPrimary, lineHeight: 20}}>
+                      Please accept the{' '}
                     </Text>
-                  </Text>
-                </Pressable>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => {
+                      const node = termsLinkRef.current;
+                      if (node?.measureInWindow != null) {
+                        node.measureInWindow((_x, y, _w, height) => showTermsModal(y + height));
+                      } else {
+                        showTermsModal();
+                      }
+                    }}>
+                    <Text
+                      style={{
+                        fontSize: 14,
+                        lineHeight: 20,
+                        color: KycTheme.primary,
+                        fontWeight: '700',
+                        textDecorationLine: 'underline',
+                        textDecorationStyle: 'dotted',
+                      }}>
+                      Terms & Conditions
+                    </Text>
+                  </Pressable>
+                  <Text style={{fontSize: 14, color: KycTheme.textPrimary, lineHeight: 20}}>*</Text>
+                </View>
               </View>
               {h.showTermsError && !h.termsAccepted ? (
                 <>
@@ -5424,26 +6345,28 @@ export function HomePage(props: Props) {
                   </View>
                 </>
               ) : null}
-              <View style={{height: 16}} />
-              {buildAadhaarNote()}
-              <View style={{height: 16}} />
+              {/* Figma login: Terms only — no Aadhaar note on this screen */}
+              <View style={{height: 24}} />
             </>
           ) : null}
-          {showGenericSubmit ? <View style={{height: 24}} /> : null}
+          {/* Brokerage plan link lives inside SegmentsSelection (Groww list). */}
+          {showGenericSubmit ? <View style={{height: isMobileStep ? 32 : 28}} /> : null}
           {showGenericSubmit ? (
             <ElevatedButton
               fullWidth
-              minHeight={isMobileStep ? 52 : 48}
-              paddingVertical={KycTheme.spacingLg}
-              paddingHorizontal={0}
-              borderRadius={isMobileStep ? 14 : KycTheme.radiusMd}
+              minHeight={54}
+              paddingVertical={16}
+              paddingHorizontal={20}
+              borderRadius={12}
+              trailingArrow={!submitCtaDisabled}
+              arrowColor={KycTheme.brandAccent}
+              loading={h.submitLoading && !h.ssoInProgress}
+              loadingLabel="Processing..."
+              label={primarySubmitLabel({isMobileStep, isEmailStep, submitButton})}
               backgroundColor={
-                isMobileStep || isNomineeStep
-                  ? submitCtaDisabled
-                    ? KycTheme.buttonDisabledPurple
-                    : KycTheme.buttonEnabledPurple
-                  : KycTheme.primary
+                submitCtaDisabled ? KycTheme.buttonDisabledPurple : KycTheme.primary
               }
+              disabledBackgroundColor={KycTheme.buttonDisabledPurple}
               onPress={
                 submitCtaDisabled
                   ? null
@@ -5458,21 +6381,8 @@ export function HomePage(props: Props) {
                         void handleSubmit(false);
                       }
                     }
-              }>
-              {h.submitLoading && !h.ssoInProgress ? (
-                <View style={{flexDirection: 'row', alignItems: 'center', justifyContent: 'center'}}>
-                  <Spinner size={20} strokeWidth={2} color="#FFFFFF" />
-                  <View style={{width: 12}} />
-                  <Text style={{color: '#FFFFFF', fontSize: 16, fontWeight: '600'}}>Processing...</Text>
-                </View>
-              ) : (
-                <View style={{flexDirection: 'row', alignItems: 'center', justifyContent: 'center'}}>
-                  <Text style={{color: submitCtaDisabled ? 'rgba(29,27,32,0.38)' : '#FFFFFF', fontSize: 16, fontWeight: '600'}}>
-                    {primarySubmitLabel({isMobileStep, submitButton})}
-                  </Text>
-                </View>
-              )}
-            </ElevatedButton>
+              }
+            />
           ) : null}
           {showGenericSubmit && submitButton?.showSubmitAnywayButton === true ? (
             <>
@@ -5526,16 +6436,27 @@ export function HomePage(props: Props) {
     );
   }
 
-  /** Disable Send OTP on mobile step until 10 digits entered AND terms accepted */
-  function isSendOtpDisabled(position: string | null | undefined): boolean {
-    if (position !== 'mobile') return false;
+  /** Disable Continue on mobile step until 10 digits entered AND terms accepted */
+  function isSendOtpDisabled(position: string | null | undefined, pageLabel?: string | null): boolean {
+    if (position !== 'mobile' && pageLabel !== 'mobile') return false;
     if (!h.termsAccepted) return true;
-    const mobile = formNotifier.formData.mobile ?? formNotifier.formData.phone ?? formNotifier.formData.mobile_number ?? '';
-    const digits = toStr(mobile).replace(/\D/g, '');
+    const fd = formNotifier.formData;
+    let digits = '';
+    for (const key of Object.keys(fd)) {
+      const kl = key.toLowerCase();
+      if (!(kl.includes('mobile') || kl.includes('phone'))) continue;
+      const d = toStr(fd[key]).replace(/\D/g, '');
+      if (d.length >= digits.length) digits = d;
+    }
+    if (digits.length === 0) {
+      digits = toStr(fd.mobile ?? fd.phone ?? fd.mobile_number ?? '').replace(/\D/g, '');
+    }
+    if (digits.length > 10) digits = digits.slice(-10);
     return digits.length !== 10 || !/^[6-9]/.test(digits);
   }
 
-  function showTermsModal(): void {
+  function showTermsModal(anchorY?: number): void {
+    h.termsPopoverAnchorY = anchorY ?? null;
     h.termsModalVisible = true;
     rerender();
   }
@@ -5720,52 +6641,307 @@ export function HomePage(props: Props) {
     }
   }
 
-  /** Edit from OTP screen: `GET /api_review_edit_page/...` — only on success refresh journey via get-context. */
-  async function requestReviewEditAndRefreshContext(currentField: string): Promise<void> {
-    const s = store;
-    if (!mounted()) return;
+  function beginOtpDestinationEdit(kind: 'mobile' | 'email'): void {
+    const draft =
+      kind === 'mobile'
+        ? resolveMobileDigitsForOtpUi(formNotifier.formData)
+        : resolveEmailForOtpUi(formNotifier.formData);
     setState(() => {
-      captureHeaderPositionForSubmit(s);
-      h.submitLoading = true;
+      h.otpEditDestination = kind;
+      h.otpEditDraft = draft;
     });
-    try {
-      debugPrint(`[HomePage] review_edit_page: ${currentField} (${widget.company}/${widget.workflowName})`);
-      const res = await KycAPI.reviewEditPage(widget.company, widget.workflowName, currentField);
-      let body: AnyMap | null;
-      try {
-        body = decodeJsonMapOrNull(res.body);
-      } catch (_) {
-        body = null;
-      }
-      const success = body?.success === true || (body?.success != null && toStr(body.success) === 'true');
-      if (res.statusCode < 200 || res.statusCode >= 300 || !success) {
-        const msg = (body?.msg != null ? toStr(body.msg) : null) ?? (body?.message != null ? toStr(body.message) : null) ?? 'Could not open edit for this step';
-        Fluttertoast.showToast({msg, gravity: 'TOP'});
+  }
+
+  function cancelOtpDestinationEdit(): void {
+    setState(() => {
+      h.otpEditDestination = null;
+      h.otpEditDraft = '';
+    });
+  }
+
+  async function submitOtpDestinationEdit(): Promise<void> {
+    const kind = h.otpEditDestination;
+    if (kind == null || h.submitLoading || h.resendOtpLoading) return;
+    Keyboard.dismiss();
+
+    if (kind === 'mobile') {
+      const digits = h.otpEditDraft.replace(/\D/g, '').slice(-10);
+      if (digits.length !== 10 || !/^[6-9]/.test(digits)) {
+        Fluttertoast.showToast({msg: 'Enter a valid 10-digit mobile number', gravity: 'TOP'});
         return;
       }
+      h.persistedMobileDigitsForOtp = digits;
+      formNotifier.handleChange('mobile_number', digits, {validationType: 'mobile'});
+      formNotifier.handleChange('phone', digits, {validationType: 'mobile'});
+      formNotifier.handleChange('mobile', digits, {validationType: 'mobile'});
+      formNotifier.handleChange('change_mobile', digits, {validationType: 'mobile'});
+      for (const k of Object.keys(formNotifier.formData)) {
+        const lk = k.toLowerCase();
+        if (lk.includes('otp') && !lk.includes('expiry')) {
+          formNotifier.handleChange(k, '', {type: 'otp'});
+        }
+      }
+      setState(() => {
+        h.otpEditDestination = null;
+        h.otpEditDraft = '';
+        h.resendOtpLoading = true;
+      });
+      try {
+        const result = await sendMobileOtpAfterNumberChange(digits);
+        if (!result.ok) {
+          Fluttertoast.showToast({
+            msg: result.message || 'Failed to send OTP. Please try again.',
+            gravity: 'TOP',
+          });
+          beginOtpDestinationEdit('mobile');
+          setState(() => {
+            h.otpEditDraft = digits;
+          });
+          return;
+        }
+        if (mounted()) {
+          setState(() => {
+            h.otpResendTimerEpoch++;
+          });
+          Fluttertoast.showToast({msg: 'OTP sent successfully', gravity: 'TOP'});
+        }
+      } finally {
+        if (mounted()) {
+          setState(() => {
+            h.resendOtpLoading = false;
+          });
+        }
+      }
+      return;
+    }
+
+    const email = h.otpEditDraft.trim();
+    if (!email.includes('@') || email.length < 5) {
+      Fluttertoast.showToast({msg: 'Enter a valid email address', gravity: 'TOP'});
+      return;
+    }
+    h.persistedEmailForOtp = email;
+    formNotifier.handleChange('email', email, {type: 'text'});
+    formNotifier.handleChange('email_id', email, {type: 'text'});
+    formNotifier.handleChange('change_email', email, {type: 'text'});
+    for (const k of Object.keys(formNotifier.formData)) {
+      const lk = k.toLowerCase();
+      if (lk.includes('otp') && !lk.includes('expiry')) {
+        formNotifier.handleChange(k, '', {type: 'otp'});
+      }
+    }
+    setState(() => {
+      h.otpEditDestination = null;
+      h.otpEditDraft = '';
+    });
+    await resendEmailOtpAfterEdit(email);
+  }
+
+  function buildOtpDestinationEditCard(kind: 'mobile' | 'email'): React.ReactElement {
+    const isMobile = kind === 'mobile';
+    const label = isMobile ? 'Mobile number' : 'Email address';
+    const hint = isMobile ? 'Enter 10-digit mobile number' : 'Enter email address';
+    const busy = h.submitLoading || h.resendOtpLoading;
+    return (
+      <View style={{alignSelf: 'stretch'}}>
+        <Text style={{fontSize: 15, fontWeight: '700', color: KycTheme.textPrimary, marginBottom: 8}}>
+          {label}
+        </Text>
+        <TextInput
+          value={h.otpEditDraft}
+          onChangeText={t => {
+            setState(() => {
+              h.otpEditDraft = isMobile ? t.replace(/\D/g, '').slice(0, 10) : t;
+            });
+          }}
+          placeholder={hint}
+          placeholderTextColor={KycTheme.input.hintColor}
+          keyboardType={isMobile ? 'number-pad' : 'email-address'}
+          autoCapitalize="none"
+          autoCorrect={false}
+          editable={!busy}
+          maxLength={isMobile ? 10 : undefined}
+          style={{
+            borderRadius: KycTheme.input.borderRadius,
+            backgroundColor: KycTheme.input.fill,
+            paddingHorizontal: KycTheme.input.paddingHorizontal,
+            paddingVertical: KycTheme.input.paddingVertical,
+            minHeight: KycTheme.input.minHeight,
+            fontSize: 16,
+            color: KycTheme.textPrimary,
+          }}
+        />
+        <View style={{height: 20}} />
+        <ElevatedButton
+          fullWidth
+          label="Send OTP"
+          loading={busy}
+          loadingLabel="Sending..."
+          onPress={busy ? null : () => void submitOtpDestinationEdit()}
+        />
+        <View style={{height: 8}} />
+        <TextButton
+          label="Cancel"
+          foregroundColor={KycTheme.textSecondary}
+          onPress={busy ? null : () => cancelOtpDestinationEdit()}
+          style={{alignSelf: 'center', paddingVertical: 8}}
+        />
+      </View>
+    );
+  }
+
+  /**
+   * Edit from OTP screen — same as web `editable_field(fieldname)`:
+   * GET `/review_edit_page/{company}/{workflow}/{field}` then refresh via get-context.
+   * STOCKART often stays on OTP after success — keep local edit mode so Change always works.
+   */
+  async function requestReviewEditAndRefreshContext(fieldCandidates: string | string[]): Promise<void> {
+    const s = store;
+    if (!mounted()) return;
+    const fields = (Array.isArray(fieldCandidates) ? fieldCandidates : [fieldCandidates])
+      .map(f => f.trim())
+      .filter(f => f.length > 0);
+    if (fields.length === 0) return;
+
+    const wantsMobile = fields.some(f => {
+      const n = f.toLowerCase();
+      return n.includes('mobile') || n === 'phone' || n === 'phone_number';
+    });
+    const wantsEmail = fields.some(f => f.toLowerCase().includes('email'));
+    const editKind: 'mobile' | 'email' | null = wantsMobile ? 'mobile' : wantsEmail ? 'email' : null;
+
+    // Show edit UI immediately — don't wait for API (STOCKART often doesn't leave OTP).
+    // Skip full-page submitLoading so the user can type while review_edit runs in background.
+    if (editKind != null) {
+      beginOtpDestinationEdit(editKind);
+    } else {
+      setState(() => {
+        captureHeaderPositionForSubmit(s);
+        h.submitLoading = true;
+      });
+    }
+    try {
+      let lastMsg = 'Could not open edit for this step';
+      let ok = false;
+      for (const currentField of fields) {
+        debugPrint(
+          `[HomePage] review_edit_page: ${currentField} (${widget.company}/${widget.workflowName})`,
+        );
+        let res = await KycAPI.reviewEditPage(widget.company, widget.workflowName, currentField);
+        let body: AnyMap | null;
+        try {
+          body = decodeJsonMapOrNull(res.body);
+        } catch (_) {
+          body = null;
+        }
+        let success =
+          body?.success === true || (body?.success != null && toStr(body.success) === 'true');
+
+        // Legacy API route fallback (Flutter used `/api_review_edit_page/...`).
+        if (!success || res.statusCode < 200 || res.statusCode >= 300) {
+          const legacy = await KycAPI.reviewEditPageApi(
+            widget.company,
+            widget.workflowName,
+            currentField,
+          );
+          try {
+            body = decodeJsonMapOrNull(legacy.body);
+          } catch (_) {
+            body = null;
+          }
+          success =
+            body?.success === true || (body?.success != null && toStr(body.success) === 'true');
+          res = legacy;
+        }
+
+        if (res.statusCode >= 200 && res.statusCode < 300 && success) {
+          ok = true;
+          break;
+        }
+        lastMsg =
+          (body?.msg != null ? toStr(body.msg) : null) ??
+          (body?.message != null ? toStr(body.message) : null) ??
+          lastMsg;
+        debugPrint(
+          `[HomePage] review_edit_page failed for ${currentField}: ${res.statusCode} ${lastMsg}`,
+        );
+      }
+
+      if (!ok) {
+        // Local edit UI already open — toast but don't block changing number/email.
+        debugPrint(`[HomePage] review_edit_page soft-fail (keeping local edit): ${lastMsg}`);
+        return;
+      }
+
       debugPrint('[HomePage] review_edit_page OK — fetching get-context');
-      await s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, '');
+      // Clear OTP boxes so edit form isn't blocked by stale OTP value.
+      for (const k of Object.keys(formNotifier.formData)) {
+        const lk = k.toLowerCase();
+        if (lk.includes('otp') && !lk.includes('expiry')) {
+          formNotifier.handleChange(k, '', {type: 'otp'});
+        }
+      }
+      // Change edit: silent get-context — keep edit form on screen (no full-screen loader).
+      await s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, '', {
+        silent: editKind != null,
+      });
       if (!mounted()) return;
       if (s.errorWithAuth != null) {
         Fluttertoast.showToast({msg: s.errorWithAuth, gravity: 'TOP'});
         return;
       }
       if (mounted()) {
-        await delay(200);
+        await delay(editKind != null ? 0 : 200);
         h.activeFieldsSyncKey = null;
         await applyFreshStepAfterSuccessfulSubmit(s);
+        // Keep typed mobile/email visible on the edit step.
+        applyPersistedMobileToForm();
+        if ((h.persistedEmailForOtp ?? '').includes('@')) {
+          const email = h.persistedEmailForOtp!;
+          formNotifier.handleChange('email', email, {type: 'text'});
+          formNotifier.handleChange('email_id', email, {type: 'text'});
+          formNotifier.handleChange('change_email', email, {type: 'text'});
+        }
         await checkAndHandleRedirect(s);
         if (!mounted()) return;
-        const response = s.fieldsWithAuth;
-        if (!isMap(response) || response.redirect !== true) {
-          goTo(`/${widget.company}/${widget.workflowName}`);
+
+        const ctx =
+          isMap(s.fieldsWithAuth) && isMap(s.fieldsWithAuth.context) ? s.fieldsWithAuth.context : null;
+        const pos = (toStrOrNull(ctx?.position) ?? '').toLowerCase();
+        const stillOnMobileOtp = pos === 'mobile_otp' || pos.startsWith('mobile_otp');
+        const stillOnEmailOtp = pos === 'email_otp' || pos.startsWith('email_otp');
+        // Backend left OTP → real mobile/email step; drop local overlay.
+        if (editKind === 'mobile' && !stillOnMobileOtp) {
+          h.otpEditDestination = null;
+          h.otpEditDraft = '';
+        } else if (editKind === 'email' && !stillOnEmailOtp) {
+          h.otpEditDestination = null;
+          h.otpEditDraft = '';
+        } else if (editKind != null && h.otpEditDestination == null) {
+          // get-context stayed on OTP — restore local edit if something cleared it.
+          beginOtpDestinationEdit(editKind);
         }
+
+        // Avoid goTo while Change edit is open — same-route setParams still re-renders
+        // hard and feels like a screen reload.
+        if (editKind == null) {
+          const response = s.fieldsWithAuth;
+          if (!isMap(response) || response.redirect !== true) {
+            goTo(`/${widget.company}/${widget.workflowName}`);
+          }
+        }
+        rerender();
       }
     } catch (e: any) {
       debugPrint(`[HomePage] review_edit_page error: ${e}\n${e?.stack ?? ''}`);
-      Fluttertoast.showToast({msg: 'Something went wrong. Please try again.', gravity: 'TOP'});
+      // Keep local edit UI — STOCKART often needs client-side Change even if API errors.
+      if (editKind != null && h.otpEditDestination == null) {
+        beginOtpDestinationEdit(editKind);
+      } else if (editKind == null) {
+        Fluttertoast.showToast({msg: 'Something went wrong. Please try again.', gravity: 'TOP'});
+      }
     } finally {
-      if (mounted()) {
+      if (mounted() && editKind == null) {
         setState(() => {
           h.submitLoading = false;
         });
@@ -5853,17 +7029,44 @@ export function HomePage(props: Props) {
     positionSegment: string;
     payload: AnyMap;
     failureMessage: string;
-  }): Promise<boolean> {
-    const endpoint = `/api/resend-otp/${opts.positionSegment}`;
-    debugPrint(`[HomePage] Resend OTP via ${endpoint} payload=${JSON.stringify(opts.payload)}`);
-    const res = await ApiClient.post(endpoint, {body: opts.payload});
+    /** When true, caller handles failure UI (e.g. get-user fallback). */
+    silentFail?: boolean;
+  }): Promise<{ok: boolean; statusCode: number; body: string}> {
+    // Match web: /resend_otp/{company}/{workflow}/{position}{step}
+    debugPrint(
+      `[HomePage] Resend OTP via /resend_otp/${widget.company}/${widget.workflowName}/${opts.positionSegment} payload=${JSON.stringify(opts.payload)}`,
+    );
+    const res = await KycAPI.resendOtpWeb(
+      widget.company,
+      widget.workflowName,
+      opts.positionSegment,
+      opts.payload,
+    );
     debugPrint(`[HomePage] Resend OTP response status=${res.statusCode}`);
     if (res.statusCode < 200 || res.statusCode >= 300) {
-      Fluttertoast.showToast({
-        msg: errorMessageFromResponse(res.statusCode, res.body),
-        gravity: 'TOP',
-      });
-      return false;
+      if (!opts.silentFail) {
+        Fluttertoast.showToast({
+          msg: errorMessageFromResponse(res.statusCode, res.body),
+          gravity: 'TOP',
+        });
+      }
+      return {ok: false, statusCode: res.statusCode, body: res.body};
+    }
+    let ok = true;
+    try {
+      const parsed = decodeJsonMapOrNull(res.body);
+      if (parsed != null && parsed.success === false) ok = false;
+    } catch (_) {
+      // non-JSON success body still counts as transport OK
+    }
+    if (!ok) {
+      if (!opts.silentFail) {
+        Fluttertoast.showToast({
+          msg: errorMessageFromResponse(res.statusCode, res.body),
+          gravity: 'TOP',
+        });
+      }
+      return {ok: false, statusCode: res.statusCode, body: res.body};
     }
     if (mounted()) {
       setState(() => {
@@ -5874,7 +7077,273 @@ export function HomePage(props: Props) {
         gravity: 'TOP',
       });
     }
-    return true;
+    return {ok: true, statusCode: res.statusCode, body: res.body};
+  }
+
+  function apiBodyMessage(body: AnyMap | null, fallback: string): string {
+    if (body == null) return fallback;
+    const msg = toStr(body.msg ?? body.message ?? '').trim();
+    return msg.length > 0 ? msg : fallback;
+  }
+
+  /**
+   * After Change: keep the current OTP session and resend to the new number.
+   * Prefer send-otp / resend_otp; fall back to fresh kyc_post + get-user.
+   */
+  async function sendMobileOtpAfterNumberChange(
+    digits: string,
+  ): Promise<{ok: boolean; message?: string}> {
+    const s = store;
+    h.persistedMobileDigitsForOtp = digits;
+    // Keep current OTP/edit UI on screen while APIs run (no full-screen reload).
+    beginSubmitTransition(s);
+
+    // 1) /api/send-otp on live session (same number change / resend path as web).
+    if (await StorageService.hasAccessToken()) {
+      const fieldNames = ['change_mobile', 'mobile_number'];
+      for (const fieldName of fieldNames) {
+        debugPrint(`[HomePage] Change mobile — /api/send-otp field=${fieldName} mobile=${digits}`);
+        const otpRes = await KycAPI.sendOtp({
+          otpFieldValue: digits,
+          otpFieldName: fieldName,
+          uniqueKeys: {mobile_number: digits, change_mobile: digits},
+        });
+        debugPrint(
+          `[HomePage] Change send-otp status=${otpRes.statusCode} body=${otpRes.body.substring(0, 240)}`,
+        );
+        let parsed: AnyMap | null = null;
+        try {
+          parsed = decodeJsonMapOrNull(otpRes.body);
+        } catch (_) {
+          parsed = null;
+        }
+        if (otpRes.statusCode >= 200 && otpRes.statusCode < 300 && parsed?.success !== false) {
+          clearSubmitFreeze();
+          return {ok: true};
+        }
+        const msg = apiBodyMessage(parsed, '');
+        // Rate-limit / hard fail — stop early and show server text (don't burn more SMS).
+        if (
+          msg.toLowerCase().includes('limit') ||
+          msg.toLowerCase().includes('try after') ||
+          msg.toLowerCase().includes('too many')
+        ) {
+          clearSubmitFreeze();
+          return {ok: false, message: msg};
+        }
+      }
+
+      // 2) Web resend_otp with updated mobile (still same journey).
+      const ctx = isMap(s.fieldsWithAuth) && isMap(s.fieldsWithAuth.context) ? s.fieldsWithAuth.context : null;
+      const resendPositionSegment = getResendOtpPositionSegment(ctx, 'mobile_otp');
+      debugPrint(`[HomePage] Change mobile — /resend_otp ${resendPositionSegment}`);
+      const result = await resendOtpByPosition({
+        store: s,
+        positionSegment: resendPositionSegment,
+        payload: {mobile_number: digits, change_mobile: digits},
+        failureMessage: 'Failed to send OTP',
+        silentFail: true,
+      });
+      if (result.ok) {
+        clearSubmitFreeze();
+        return {ok: true};
+      }
+      let resendBody: AnyMap | null = null;
+      try {
+        resendBody = decodeJsonMapOrNull(result.body);
+      } catch (_) {
+        resendBody = null;
+      }
+      const resendMsg = apiBodyMessage(resendBody, '');
+      if (
+        resendMsg.toLowerCase().includes('limit') ||
+        resendMsg.toLowerCase().includes('try after') ||
+        resendMsg.toLowerCase().includes('too many')
+      ) {
+        clearSubmitFreeze();
+        return {ok: false, message: resendMsg};
+      }
+    }
+
+    // 3) Last resort: fresh journey kyc_post + get-user (pre–2-OTP-fix path).
+    debugPrint('[HomePage] Change mobile — falling back to fresh kyc_post');
+    const recovered = await resendMobileOtpViaGetUser();
+    if (recovered.ok) return {ok: true};
+    clearSubmitFreeze();
+    return {
+      ok: false,
+      message: recovered.message || 'Failed to send OTP. Please try again.',
+    };
+  }
+
+  /**
+   * After kyc_post has already sent SMS: obtain access_token without a 2nd SMS.
+   * Never clear the journey token then call get-user(mobile) — that restarts OTP.
+   */
+  async function sessionAfterMobileSmsKycPost(opts: {
+    journeyToken: string;
+    mobileDigits: string;
+    store: AppStore;
+  }): Promise<HttpResponse> {
+    const {journeyToken, mobileDigits, store: s} = opts;
+    await StorageService.setAccessToken(journeyToken);
+
+    // 1) get-context with journey (web-style — no SMS).
+    await s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, '', {silent: true});
+    if (isMap(s.fieldsWithAuth) && s.errorWithAuth == null) {
+      const pos = (toStrOrNull(s.fieldsWithAuth.context?.position) ?? '').toLowerCase();
+      debugPrint(`[HomePage] post-kyc_post get-context position=${pos || '(none)'}`);
+      if (pos.length > 0) {
+        return {
+          statusCode: 200,
+          body: JSON.stringify({
+            success: true,
+            msg: 'OTP sent',
+            access_token: journeyToken,
+            refresh_token: journeyToken,
+          }),
+          headers: {},
+        };
+      }
+    }
+
+    // 2) get-user with empty body — session upgrade only (no mobile OTP trigger).
+    debugPrint('[HomePage] post-kyc_post get-user {} (session only)');
+    const headers = {'Content-Type': 'application/json'};
+    let res = await KycAPI.submitKyc(widget.company, widget.workflowName, {}, headers);
+    let body: AnyMap | null = null;
+    try {
+      body = decodeJsonMapOrNull(res.body);
+    } catch (_) {
+      body = null;
+    }
+    if (
+      res.statusCode >= 200 &&
+      res.statusCode < 300 &&
+      body?.success === true &&
+      typeof body.access_token === 'string'
+    ) {
+      return res;
+    }
+
+    // 3) Last resort: get-user(mobile) but KEEP journey token (still better than clear+fresh).
+    debugPrint(
+      `[HomePage] post-kyc_post get-user {} failed (${res.statusCode}) — get-user(mobile) with journey kept`,
+    );
+    await StorageService.setAccessToken(journeyToken);
+    return KycAPI.submitKyc(
+      widget.company,
+      widget.workflowName,
+      {mobile_number: mobileDigits},
+      headers,
+    );
+  }
+
+  /** Stale OTP session → kyc_post (1 SMS) + session upgrade (no 2nd SMS). */
+  async function resendMobileOtpViaGetUser(): Promise<{ok: boolean; message?: string}> {
+    const digits = resolveMobileDigitsForOtpUi(formNotifier.formData);
+    if (digits.length !== 10) {
+      return {ok: false, message: 'Please use Change to enter a valid mobile number'};
+    }
+    debugPrint(`[HomePage] Resend via kyc_post + session upgrade mobile=${digits}`);
+    h.persistedMobileDigitsForOtp = digits;
+    clearAuthenticatedStepCache();
+    store.clearAuthError();
+    h.isAuthenticated = false;
+
+    const startJourney = async (): Promise<string | null> => {
+      await KycAPI.clearJourneySession(widget.company, widget.workflowName);
+      const token = await KycAPI.bootstrapJourneyAccessToken(widget.company, widget.workflowName);
+      if (token != null && token.length > 0) {
+        h.isAuthenticated = false;
+      }
+      return token;
+    };
+
+    let journeyToken = await startJourney();
+    if (journeyToken == null) {
+      return {ok: false, message: 'Could not start KYC session. Please try again.'};
+    }
+    await StorageService.setAccessToken(journeyToken);
+
+    const postMobileKyc = () =>
+      KycAPI.submitMobileKycPostWeb({
+        company: widget.company,
+        workflowName: widget.workflowName,
+        mobileNumber: digits,
+        pageStepId: '1',
+      });
+
+    let kycRes = await postMobileKyc();
+    debugPrint(`[HomePage] resend kyc_post status=${kycRes.statusCode} body=${kycRes.body.substring(0, 240)}`);
+    let kycBody: AnyMap | null = null;
+    try {
+      kycBody = decodeJsonMapOrNull(kycRes.body);
+    } catch (_) {
+      kycBody = null;
+    }
+
+    const isKycOk = (body: AnyMap | null, status: number) =>
+      status >= 200 &&
+      status < 300 &&
+      (body?.success === true || toStr(body?.message).toLowerCase() === 'working');
+    const isSessionOverlap = (body: AnyMap | null) => {
+      if (body == null) return false;
+      const msg = toStr(body.msg ?? body.message).toLowerCase();
+      return (
+        body.success === false &&
+        (msg.includes('session overlap') ||
+          msg.includes('another tab') ||
+          msg.includes('multiple tab') ||
+          body.redirect === true)
+      );
+    };
+
+    if (!isKycOk(kycBody, kycRes.statusCode) && isSessionOverlap(kycBody)) {
+      debugPrint('[HomePage] Session overlap on resend kyc_post — clear + retry once');
+      h.isAuthenticated = false;
+      journeyToken = await startJourney();
+      if (journeyToken != null && journeyToken.length > 0) {
+        await StorageService.setAccessToken(journeyToken);
+        kycRes = await postMobileKyc();
+        debugPrint(
+          `[HomePage] resend kyc_post retry status=${kycRes.statusCode} body=${kycRes.body.substring(0, 240)}`,
+        );
+        try {
+          kycBody = decodeJsonMapOrNull(kycRes.body);
+        } catch (_) {
+          kycBody = null;
+        }
+      }
+    }
+
+    if (!isKycOk(kycBody, kycRes.statusCode)) {
+      await StorageService.clearAuthTokens();
+      return {
+        ok: false,
+        message: apiBodyMessage(kycBody, errorMessageFromResponse(kycRes.statusCode, kycRes.body)),
+      };
+    }
+
+    const sessionRes = await sessionAfterMobileSmsKycPost({
+      journeyToken: journeyToken!,
+      mobileDigits: digits,
+      store,
+    });
+    let body: AnyMap | null = null;
+    try {
+      body = decodeJsonMapOrNull(sessionRes.body);
+    } catch (_) {
+      body = null;
+    }
+    if (!(sessionRes.statusCode >= 200 && sessionRes.statusCode < 300 && body?.success === true)) {
+      return {
+        ok: false,
+        message: apiBodyMessage(body, errorMessageFromResponse(sessionRes.statusCode, sessionRes.body)),
+      };
+    }
+    await handleSubmitResponse(sessionRes, store);
+    return {ok: true};
   }
 
   function getResendOtpPositionSegment(ctx: AnyMap | null | undefined, fallbackPosition: string): string {
@@ -5893,14 +7362,62 @@ export function HomePage(props: Props) {
       h.resendOtpLoading = true;
     });
     try {
+      const digits = resolveMobileDigitsForOtpUi(formNotifier.formData);
+      // 1) Web-parity send-otp (needs live Bearer from current journey)
+      if (digits.length === 10 && (await StorageService.hasAccessToken())) {
+        debugPrint('[HomePage] Mobile Resend — /api/send-otp');
+        const otpRes = await KycAPI.sendOtp({
+          otpFieldValue: digits,
+          otpFieldName: 'mobile_number',
+          uniqueKeys: {mobile_number: digits},
+        });
+        debugPrint(`[HomePage] Resend send-otp status=${otpRes.statusCode} body=${otpRes.body.substring(0, 200)}`);
+        if (otpRes.statusCode >= 200 && otpRes.statusCode < 300) {
+          let ok = true;
+          try {
+            const parsed = decodeJsonMapOrNull(otpRes.body);
+            if (parsed != null && parsed.success === false) ok = false;
+          } catch (_) {}
+          if (ok) {
+            if (mounted()) {
+              setState(() => {
+                h.otpResendTimerEpoch++;
+              });
+              Fluttertoast.showToast({msg: 'OTP sent successfully', gravity: 'TOP'});
+            }
+            return;
+          }
+        }
+      }
+
+      // 2) Web resend_otp/{company}/{workflow}/{mobile_otp}{step}
       const ctx = isMap(s.fieldsWithAuth) && isMap(s.fieldsWithAuth.context) ? s.fieldsWithAuth.context : null;
       const resendPositionSegment = getResendOtpPositionSegment(ctx, 'mobile_otp');
-      await resendOtpByPosition({
+      const payload: AnyMap = digits.length === 10 ? {mobile_number: digits} : {};
+      const result = await resendOtpByPosition({
         store: s,
         positionSegment: resendPositionSegment,
-        payload: {},
+        payload,
         failureMessage: 'Failed to resend OTP',
+        silentFail: true,
       });
+      if (result.ok) return;
+
+      // 3) Last resort: fresh get-user + send-otp
+      debugPrint(`[HomePage] Resend failed (${result.statusCode}) — recovering via get-user + send-otp`);
+      Fluttertoast.showToast({msg: 'Refreshing OTP…', gravity: 'TOP'});
+      const recovered = await resendMobileOtpViaGetUser();
+      if (!recovered.ok) {
+        Fluttertoast.showToast({
+          msg:
+            recovered.message ||
+            errorMessageFromResponse(result.statusCode, result.body),
+          gravity: 'TOP',
+        });
+      }
+    } catch (e) {
+      debugPrint(`[HomePage] Resend OTP exception: ${e}`);
+      Fluttertoast.showToast({msg: 'Failed to resend OTP', gravity: 'TOP'});
     } finally {
       if (mounted()) {
         setState(() => {
@@ -5928,6 +7445,7 @@ export function HomePage(props: Props) {
         positionSegment: resendPositionSegment,
         payload,
         failureMessage: 'Failed to refresh OTP step',
+        silentFail: false,
       });
       if (mounted()) {
         applyPersistedEmailToForm();
@@ -5943,8 +7461,7 @@ export function HomePage(props: Props) {
     }
   }
 
-  // Previous flow: Edit opened a modal and then called get-user / kyc-post resend.
-  // Replaced by `requestReviewEditAndRefreshContext` → GET `/api_review_edit_page/...` then get-context.
+  // Web: Edit → editable_field('change_mobile'|'change_email') → GET /review_edit_page/... → reload.
 
   function buildOtpVerifyCard(otpField: AnyMap, activeFields: any): React.ReactElement {
     const otpName = toStrOrNull(otpField.name) ?? 'otp';
@@ -5955,27 +7472,98 @@ export function HomePage(props: Props) {
     const isEmailOtp = position === 'email_otp' || position.startsWith('email_otp');
     const isMobileOtp = position === 'mobile_otp' || position.startsWith('mobile_otp');
 
-    // Step-specific copy: no mobile/SMS wording on email_otp
+    // Change → local edit form when backend stays on OTP (STOCKART).
+    if (h.otpEditDestination === 'mobile' && (isMobileOtp || !isEmailOtp)) {
+      return buildOtpDestinationEditCard('mobile');
+    }
+    if (h.otpEditDestination === 'email' && (isEmailOtp || !isMobileOtp)) {
+      return buildOtpDestinationEditCard('email');
+    }
+
+    // Figma: destination only inside "OTP sent to" card (+ Change link)
     let sentToText: string;
+    let otpFieldLabel: string;
+    let otpFieldHint: string;
     let onEdit: (() => void) | null;
     if (isEmailOtp) {
       const displayEmail = resolveEmailForOtpUi(formData);
-      sentToText = `We have sent you an OTP on ${displayEmail.length === 0 ? 'your email' : displayEmail}`;
+      sentToText = displayEmail.length === 0 ? 'your email' : displayEmail;
+      otpFieldLabel = 'Email OTP';
+      otpFieldHint = 'code sent to your email';
       onEdit = () => {
-        void requestReviewEditAndRefreshContext('change_email');
+        void requestReviewEditAndRefreshContext(['change_email', 'email', 'email_id', 'emailid']);
       };
     } else {
       const displayDigits = resolveMobileDigitsForOtpUi(formData);
-      sentToText = `We have sent you an OTP via sms on +91 ${displayDigits.length === 0 ? '' : displayDigits}`;
-      onEdit = isMobileOtp
-        ? () => {
-            void requestReviewEditAndRefreshContext('change_mobile');
-          }
-        : null;
+      sentToText = `+91 ${displayDigits.length === 0 ? '' : displayDigits}`.trim();
+      otpFieldLabel = 'Mobile OTP';
+      otpFieldHint = 'code sent to your mobile number';
+      // Always allow Change on mobile OTP (web Edit pencil / Change).
+      onEdit = () => {
+        void requestReviewEditAndRefreshContext(['change_mobile', 'mobile_number', 'mobile', 'phone']);
+      };
+      if (!isMobileOtp && !isEmailOtp) {
+        // Nominee / other OTP: no phone/email edit.
+        onEdit = null;
+      }
     }
 
-    const fieldList = Array.isArray(activeFields) ? activeFields : [];
+    const page = isMap(activeFields) ? activeFields : null;
+    const fieldList = Array.isArray(activeFields)
+      ? activeFields
+      : Array.isArray(page?.fields)
+        ? (page!.fields as any[])
+        : [];
     const otpExpiry = resolveOtpExpiryConfig(fieldList, otpField);
+    // get-context OTP field often omits otpLength; Meon puts it on the Send-OTP field
+    // (e.g. email.otpLength=4, mobile_number.otpLength=6). Prefer cache from that step.
+    let otpLength = resolveOtpLengthFromField(otpField, {
+      page,
+      workflowFields: isMap(s.fields) ? s.fields : null,
+    });
+    const cacheKeys = [
+      position,
+      toStrOrNull(page?.moduleName),
+      toStrOrNull(page?.name),
+      toStrOrNull(otpField.otpField),
+      otpName,
+    ]
+      .map(k => (k ?? '').trim().toLowerCase())
+      .filter(k => k.length > 0);
+    for (const key of cacheKeys) {
+      const cached = h.cachedOtpLengthByTarget[key];
+      if (cached != null && cached >= 4 && cached <= 8) {
+        otpLength = cached;
+        break;
+      }
+    }
+    // Email OTP workflows are typically 4-digit when API omits length entirely.
+    if (
+      otpLength === 6 &&
+      isEmailOtp &&
+      cacheKeys.every(k => h.cachedOtpLengthByTarget[k] == null) &&
+      otpField.otpLength == null &&
+      otpField.size == null
+    ) {
+      otpLength = 4;
+    }
+    debugPrint(
+      `[HomePage] OTP field=${otpName} resolvedLength=${otpLength} raw=${JSON.stringify({
+        size: otpField.size,
+        length: otpField.length,
+        maxLength: otpField.maxLength ?? otpField.maxlength,
+        otpLength: otpField.otpLength,
+        pageOtpLength: page?.otpLength,
+        cached: cacheKeys.map(k => ({[k]: h.cachedOtpLengthByTarget[k] ?? null})),
+        workflowOtpLength: isMap(s.fields)
+          ? (Array.isArray(s.fields.fields) ? s.fields.fields : [])
+              .filter((f: any) => isMap(f) && (f.otpLength != null || f.otp_length != null))
+              .map((f: AnyMap) => ({name: f.name, otpLength: f.otpLength ?? f.otp_length, otpField: f.otpField}))
+          : [],
+        validation: otpField.validation,
+        otpExpiry,
+      })}`,
+    );
     if (otpExpiry != null) {
       debugPrint(`[HomePage] OTP expiry config: ${JSON.stringify(otpExpiry)}`);
     }
@@ -5983,8 +7571,10 @@ export function HomePage(props: Props) {
     return (
       <View style={{alignItems: 'stretch'}}>
         <OtpVerifySection
-          key={`otp-${position}-${h.otpResendTimerEpoch}`}
+          key={`otp-${position}-${otpLength}-${h.otpResendTimerEpoch}`}
           sentToText={sentToText}
+          otpFieldLabel={otpFieldLabel}
+          otpFieldHint={`${otpLength}-digit ${otpFieldHint}`}
           onEdit={onEdit}
           onVerify={(otp: string) => {
             if (h.submitLoading) return;
@@ -6000,7 +7590,7 @@ export function HomePage(props: Props) {
               const email = resolveEmailForOtpUi({...formNotifier.formData});
               if (!email.includes('@')) {
                 Fluttertoast.showToast({
-                  msg: 'Please use Edit to enter a valid email',
+                  msg: 'Please use Change to enter a valid email',
                   gravity: 'TOP',
                 });
                 return;
@@ -6011,16 +7601,11 @@ export function HomePage(props: Props) {
           otpExpiry={otpExpiry}
           verifyLoading={h.submitLoading}
           resendLoading={h.resendOtpLoading}
-          useSixBoxes={false} // Email OTP: single input per Figma (no 6 boxes)
+          useSixBoxes
+          otpLength={otpLength}
         />
-        <View style={{height: 20}} />
-        <KycNoteBox
-          text={KycNoteBox.aadhaarNote}
-          linkText="here"
-          onLinkTap={() => {
-            // Optional: open Aadhaar link
-          }}
-        />
+
+        {/* Figma OTP screens: no Aadhaar note (shown on mobile entry step only). */}
       </View>
     );
   }
@@ -6079,6 +7664,14 @@ export function HomePage(props: Props) {
       } else {
         h.mobileTermsAutoSelectedStepKey = null;
       }
+      // Drop Change overlay once workflow leaves OTP (or when destination kind no longer matches).
+      if (h.otpEditDestination === 'mobile' && !(pos === 'mobile_otp' || pos.startsWith('mobile_otp'))) {
+        h.otpEditDestination = null;
+        h.otpEditDraft = '';
+      } else if (h.otpEditDestination === 'email' && !(pos === 'email_otp' || pos.startsWith('email_otp'))) {
+        h.otpEditDestination = null;
+        h.otpEditDraft = '';
+      }
     });
 
     // --- Stepper UI (hidden temporarily) ---
@@ -6120,15 +7713,7 @@ export function HomePage(props: Props) {
     // Paired with the fade transition on the webview route to guarantee
     // smooth transition without flash of home-page UI.
     if (h.webViewTransitionActive) {
-      return scaffold(
-        '#FFFFFF',
-        <View style={{flex: 1, alignItems: 'center', justifyContent: 'center'}}>
-          <Spinner size={32} strokeWidth={3} color={KycTheme.primary} />
-          <View style={{height: 16}} />
-          <Text style={{fontSize: 14, fontWeight: '500', color: KycTheme.textSecondary}}>Opening verification...</Text>
-        </View>,
-        false,
-      );
+      return scaffold('#FFFFFF', <Loader minimal />, false);
     }
 
     if (h.ssoInProgress) {
@@ -6137,6 +7722,13 @@ export function HomePage(props: Props) {
 
     if (h.loadWorkflowActive) {
       return scaffold(KycTheme.background, <Loader message="Setting up your KYC journey..." />);
+    }
+
+    // Silent bridge step: never paint the continue form — loader + auto-submit only.
+    const continueStep = submitValidationStep(s);
+    if (isContinueKycStep(continueStep.position, continueStep.pageLabel) || h.autoSubmittingContinue) {
+      scheduleContinueAutoSubmitIfNeeded(s);
+      return scaffold(KycTheme.background, <Loader message="Preparing next step..." />);
     }
 
     if (responseIndicatesKycCompleted(s.fieldsWithAuth) || h.navigatingToKycCompleted) {
@@ -6172,8 +7764,15 @@ export function HomePage(props: Props) {
       });
     }
 
-    // get-context refresh (not submit): full-screen loader. Submit keeps button spinner.
-    if (s.loadingWithAuth && !h.submitLoading && !h.ssoInProgress) {
+    // get-context refresh (not submit / resend / Change edit): full-screen loader.
+    // Send OTP + Change keep the form visible (no reload flash).
+    if (
+      s.loadingWithAuth &&
+      !h.submitLoading &&
+      !h.resendOtpLoading &&
+      h.otpEditDestination == null &&
+      !h.ssoInProgress
+    ) {
       return buildStepTransitionScaffold({
         showStepper,
         stepperWidget,
@@ -6226,36 +7825,48 @@ export function HomePage(props: Props) {
     const rawPosition = toStrOrNull(ctx?.position);
 
     let pageTitle: string | null = null;
+    let pageSubtitle: string | null = null;
 
     if (ctx == null) {
-      // Hero title only on true first screen (no token). Mid-journey never show it.
-      if (isAuthenticated || isMidAuthenticatedJourney(s)) {
-        pageTitle = h.cachedPageTitle;
+      // Hero title on login / first screen. Journey JWT alone must not hide titles.
+      const onLoginForm = !isMidAuthenticatedJourney(s);
+      if (onLoginForm) {
+        const figma = figmaTitleForStep('mobile', 'mobile');
+        pageTitle = figma?.title ?? 'Verify Your Mobile Number';
+        pageSubtitle = figma?.subtitle ?? 'Enter your mobile number';
       } else {
-        pageTitle = 'Start your KYC or pickup where you left off';
+        pageTitle = h.cachedPageTitle;
       }
     } else {
-      // Prefer human-friendly titles from context / activeFields.
-      let pageLabel: string | null = rawPageLabel;
-
-      // If backend label is same as technical position (e.g. "personal_details"),
-      // don't show it as a title – stepper already shows the step name.
-      if (rawPageLabel != null && rawPosition != null && rawPageLabel.toLowerCase().trim() === rawPosition.toLowerCase().trim()) {
-        pageLabel = null;
-      }
-
-      pageTitle =
-        pageLabel ??
-        pageName ??
-        (isMap(activeFields) ? toStrOrNull(activeFields.title ?? activeFields.pageTitle) : null);
-
-      // If title still looks like a technical key (all lowercase/underscores),
-      // hide it and rely on the stepper only.
-      if (pageTitle != null) {
-        const simple = pageTitle.trim();
-        const isCodeStyle = /^[a-z0-9_]+$/.test(simple);
-        if (isCodeStyle) {
-          pageTitle = null;
+      // Prefer Figma Mobile Individual titles for known steps.
+      // Change-mobile / Change-email overlay: login-style copy (not OTP boxes title).
+      if (h.otpEditDestination === 'mobile') {
+        pageTitle = 'Change Mobile Number';
+        pageSubtitle = 'Enter your mobile number';
+      } else if (h.otpEditDestination === 'email') {
+        pageTitle = 'Change Email Address';
+        pageSubtitle = 'Enter your email address';
+      } else {
+        const figma = figmaTitleForStep(rawPosition, rawPageLabel);
+        if (figma != null) {
+          pageTitle = figma.title;
+          pageSubtitle = figma.subtitle ?? null;
+        } else {
+          let pageLabel: string | null = rawPageLabel;
+          if (rawPageLabel != null && rawPosition != null && rawPageLabel.toLowerCase().trim() === rawPosition.toLowerCase().trim()) {
+            pageLabel = null;
+          }
+          pageTitle =
+            pageLabel ??
+            pageName ??
+            (isMap(activeFields) ? toStrOrNull(activeFields.title ?? activeFields.pageTitle) : null);
+          if (pageTitle != null) {
+            const simple = pageTitle.trim();
+            const isCodeStyle = /^[a-z0-9_]+$/.test(simple);
+            if (isCodeStyle) {
+              pageTitle = null;
+            }
+          }
         }
       }
       cacheAuthenticatedStepUi({
@@ -6284,24 +7895,34 @@ export function HomePage(props: Props) {
         </IconButton>
       ) : undefined;
 
+    // Fade key: step position + page id only. Change edit swaps in-place (no reload fade).
+    // Frozen during submit so the outgoing screen stays put until the next step is ready.
+    const uiCtx = contextForUi(s);
+    const fadePosition =
+      toStrOrNull(uiCtx?.position) ?? rawPosition ?? (isAuthenticated ? 'auth' : 'login');
+    const fadePageId = toStrOrNull(uiCtx?.page?.id) ?? toStrOrNull(page?.id) ?? '';
+    const contentFadeKey = `${fadePosition}|${fadePageId}`;
+
     // `showStepper` is a compile-time `false` in the Flutter app; only the non-stepper branch is reachable.
+    // Figma: white chrome + logo badge; green footer only. Header owns top inset.
     return scaffold(
-      KycTheme.background,
-      <View style={{flex: 1, alignItems: 'stretch'}}>
-        {isAuthenticated ? buildAuthenticatedHeaderActions(s) : null}
-        <View style={{flex: 1}}>
-          <KycLayout
-            title={pageTitle}
-            stepperSteps={null}
-            stepperIndex={null}
-            skipScaffold
-            leading={backButton}
-            trailing={null}
-            showDocumentsSection={showDocumentsSection}>
-            {buildForm(fieldList, activeFields, submitButton, s, isAuthenticated)}
-          </KycLayout>
-        </View>
+      KycTheme.white,
+      <View style={{flex: 1, backgroundColor: KycTheme.white}}>
+        <StatusBar barStyle="dark-content" />
+        <KycLayout
+          title={pageTitle}
+          subtitle={pageSubtitle}
+          stepperSteps={null}
+          stepperIndex={null}
+          skipScaffold
+          contentKey={contentFadeKey}
+          leading={backButton}
+          trailing={isAuthenticated ? buildAuthenticatedHeaderActions(s) : undefined}
+          showDocumentsSection={showDocumentsSection}>
+          {buildForm(fieldList, activeFields, submitButton, s, isAuthenticated)}
+        </KycLayout>
       </View>,
+      false,
     );
   }
 
@@ -6455,22 +8076,24 @@ export function HomePage(props: Props) {
           }}
         />
 
-        {/* Brokerage plan (segments step) */}
-        <BrokeragePlanDialog
-          visible={h.brokeragePlanDialogVisible}
-          onDismiss={() => {
-            h.brokeragePlanDialogVisible = false;
-            rerender();
-          }}
-          onDone={() => {
-            // Only after user taps Done in the dialog
-            formNotifier.handleChange('brokerage_plan', 'Brokerage Plan');
-            setState(() => {
-              h.segmentsBrokerageUserConfirmed = true;
-            });
-            Fluttertoast.showToast({msg: 'Brokerage plan applied', gravity: 'TOP'});
-          }}
-        />
+        {/* Brokerage plan (segments step) — hidden while kShowViewBrokeragePlan is false */}
+        {kShowViewBrokeragePlan ? (
+          <BrokeragePlanDialog
+            visible={h.brokeragePlanDialogVisible}
+            onDismiss={() => {
+              h.brokeragePlanDialogVisible = false;
+              rerender();
+            }}
+            onDone={() => {
+              // Only after user taps Done in the dialog
+              formNotifier.handleChange('brokerage_plan', 'Brokerage Plan');
+              setState(() => {
+                h.segmentsBrokerageUserConfirmed = true;
+              });
+              Fluttertoast.showToast({msg: 'Brokerage plan applied', gravity: 'TOP'});
+            }}
+          />
+        ) : null}
 
         {/* Penny drop save / retake */}
         <AlertDialogView
@@ -6505,47 +8128,16 @@ export function HomePage(props: Props) {
           </ScrollView>
         </AlertDialogView>
 
-        {/* Terms & Conditions bottom sheet */}
-        <Modal
+        {/* Terms & Conditions — premium 1FC popover (live.meon.co.in/onefc) */}
+        <TermsConditionsPopover
           visible={h.termsModalVisible}
-          transparent
-          animationType="slide"
-          statusBarTranslucent
-          onRequestClose={() => {
+          anchorY={h.termsPopoverAnchorY}
+          onClose={() => {
             h.termsModalVisible = false;
+            h.termsPopoverAnchorY = null;
             rerender();
-          }}>
-          <View style={{flex: 1, justifyContent: 'flex-end', backgroundColor: DIALOG_BARRIER}}>
-            <Pressable
-              style={{position: 'absolute', top: 0, left: 0, right: 0, bottom: 0}}
-              onPress={() => {
-                h.termsModalVisible = false;
-                rerender();
-              }}
-            />
-            <View style={{padding: 24, backgroundColor: '#FFFFFF', borderTopLeftRadius: 16, borderTopRightRadius: 16}}>
-              <SafeAreaView edges={['bottom']}>
-                <View style={{alignItems: 'stretch'}}>
-                  <View style={{flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'}}>
-                    <Text style={{fontSize: 18, fontWeight: '700', color: '#000000'}}>Terms & Conditions</Text>
-                    <IconButton
-                      onPress={() => {
-                        h.termsModalVisible = false;
-                        rerender();
-                      }}>
-                      <MaterialIcon name="close" size={24} color="#000000" />
-                    </IconButton>
-                  </View>
-                  <View style={{height: 12}} />
-                  <Text style={{fontSize: 14, lineHeight: 21, color: '#000000'}}>
-                    By signing up, You agree that TRUEWEALTH representative may contact you telephonically in connection with
-                    the services or your registration on the platform or to introduce new product/ service offerings.
-                  </Text>
-                </View>
-              </SafeAreaView>
-            </View>
-          </View>
-        </Modal>
+          }}
+        />
 
         {/* BP Wealth tariff PDF preview (iOS) */}
         <BpWealthTariffPdfPreviewDialog
@@ -6581,10 +8173,14 @@ export function HomePage(props: Props) {
   }, []);
 
   // FutureBuilder<bool>(future: StorageService.hasAccessToken()) – re-queried on every rebuild.
+  // Skip during Send OTP / resend — journey JWT is temporarily stored for kyc_post and must
+  // not flip chrome to "authenticated" (that caused a full-screen reload flash).
   useEffect(() => {
     let cancelled = false;
+    if (h.submitLoading || h.resendOtpLoading) return;
     void StorageService.hasAccessToken().then(v => {
       if (cancelled || !h.mounted) return;
+      if (h.submitLoading || h.resendOtpLoading) return;
       if (h.isAuthenticated !== v) {
         h.isAuthenticated = v;
         rerender();

@@ -36,7 +36,27 @@ function headersToRecord(h: Headers): Record<string, string> {
   h.forEach((v, k) => {
     out[k.toLowerCase()] = v;
   });
+  // RN / undici: Set-Cookie is often omitted from forEach; recover via getSetCookie().
+  const anyH = h as Headers & {getSetCookie?: () => string[]};
+  if (typeof anyH.getSetCookie === 'function') {
+    const cookies = anyH.getSetCookie();
+    if (cookies != null && cookies.length > 0) {
+      out['set-cookie'] = cookies.join('\n');
+    }
+  }
   return out;
+}
+
+/** Pull `journey_access_token` from Set-Cookie header text (one or many). */
+export function journeyTokenFromSetCookie(setCookieHeader: string | null | undefined): string | null {
+  if (setCookieHeader == null || setCookieHeader.length === 0) return null;
+  const m = setCookieHeader.match(/journey_access_token=([^;\s]+)/i);
+  if (m == null || m[1] == null || m[1].length === 0) return null;
+  try {
+    return decodeURIComponent(m[1]);
+  } catch (_) {
+    return m[1];
+  }
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => void): Promise<T> {

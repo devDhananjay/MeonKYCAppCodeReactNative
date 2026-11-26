@@ -1,5 +1,5 @@
 import React from 'react';
-import {Pressable, StyleProp, Text, TextStyle, View, ViewStyle} from 'react-native';
+import {ActivityIndicator, Pressable, StyleProp, Text, TextStyle, View, ViewStyle} from 'react-native';
 import {KycTheme} from '../theme/kycTheme';
 import {MaterialIcon} from './MaterialIcon';
 
@@ -30,6 +30,74 @@ export interface MaterialButtonProps {
   /** Stretch to parent width (Flutter `SizedBox(width: double.infinity)` / minimumSize.width = infinity). */
   fullWidth?: boolean;
   style?: StyleProp<ViewStyle>;
+  /** Label left + arrow right on one row (Pressable itself is the row). */
+  trailingArrow?: boolean;
+  arrowColor?: string;
+  loading?: boolean;
+  loadingLabel?: string;
+}
+
+/**
+ * Label left + lime arrow right — Pressable-level row so text & arrow never stack.
+ * Prefer ElevatedButton `trailingArrow` when possible; this is for custom Pressables.
+ */
+export function CtaWithArrow({
+  label,
+  loading = false,
+  loadingLabel = 'Processing...',
+  showArrow = true,
+  arrowColor = KycTheme.brandAccent,
+  labelColor = '#FFFFFF',
+  labelSize = 15,
+}: {
+  label: string;
+  loading?: boolean;
+  loadingLabel?: string;
+  showArrow?: boolean;
+  arrowColor?: string;
+  labelColor?: string;
+  labelSize?: number;
+}) {
+  if (loading) {
+    return (
+      <View style={{flexDirection: 'row', alignItems: 'center', justifyContent: 'center', alignSelf: 'stretch'}}>
+        <ActivityIndicator size="small" color={labelColor} />
+        <View style={{width: 10}} />
+        <Text numberOfLines={1} style={{color: labelColor, fontSize: labelSize, fontWeight: '600'}}>
+          {loadingLabel}
+        </Text>
+      </View>
+    );
+  }
+  return (
+    <View
+      style={{
+        flexDirection: 'row',
+        flexWrap: 'nowrap',
+        alignItems: 'center',
+        alignSelf: 'stretch',
+        width: '100%',
+      }}>
+      <Text
+        numberOfLines={1}
+        ellipsizeMode="tail"
+        style={{
+          flexShrink: 1,
+          color: labelColor,
+          fontSize: labelSize,
+          fontWeight: '600',
+          includeFontPadding: false,
+        }}>
+        {label}
+      </Text>
+      {showArrow ? (
+        <>
+          <View style={{flexGrow: 1, flexShrink: 1, minWidth: 12}} />
+          <MaterialIcon name="arrow_forward" size={20} color={arrowColor} />
+        </>
+      ) : null}
+    </View>
+  );
 }
 
 /**
@@ -46,20 +114,26 @@ export function ElevatedButton({
   disabledBackgroundColor = onSurface12,
   disabledForegroundColor = onSurface38,
   paddingVertical = 16,
-  paddingHorizontal = 24,
-  borderRadius = 12,
+  paddingHorizontal = 20,
+  borderRadius = KycTheme.button.borderRadius,
   borderColor,
   borderWidth,
   minWidth,
-  minHeight = 40,
+  minHeight = KycTheme.button.minHeight,
   fullWidth = false,
   style,
+  trailingArrow = false,
+  arrowColor = KycTheme.brandAccent,
+  loading = false,
+  loadingLabel = 'Processing...',
 }: MaterialButtonProps) {
   const disabled = onPress == null;
   const fg = disabled ? disabledForegroundColor : foregroundColor;
+  const useArrowRow = trailingArrow && children == null;
+
   return (
     <Pressable
-      disabled={disabled}
+      disabled={disabled || loading}
       onPress={() => onPress?.()}
       style={({pressed}) => [
         {
@@ -71,15 +145,44 @@ export function ElevatedButton({
           borderWidth,
           minWidth: minWidth as any,
           minHeight,
+          flexDirection: 'row',
+          flexWrap: 'nowrap',
           alignItems: 'center',
-          justifyContent: 'center',
+          justifyContent: useArrowRow ? 'flex-start' : 'center',
           alignSelf: fullWidth ? 'stretch' : 'flex-start',
-          opacity: pressed && !disabled ? 0.85 : 1,
+          width: fullWidth ? '100%' : undefined,
+          opacity: pressed && !disabled && !loading ? 0.85 : 1,
         },
         style,
       ]}>
       {children != null ? (
         children
+      ) : loading ? (
+        <>
+          <ActivityIndicator size="small" color={fg} />
+          <View style={{width: 10}} />
+          <Text numberOfLines={1} style={{fontSize: 15, fontWeight: '600', color: fg, ...labelStyle}}>
+            {loadingLabel}
+          </Text>
+        </>
+      ) : useArrowRow ? (
+        <>
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="tail"
+            style={{
+              flexShrink: 1,
+              fontSize: 15,
+              fontWeight: '600',
+              color: fg,
+              includeFontPadding: false,
+              ...labelStyle,
+            }}>
+            {label}
+          </Text>
+          <View style={{flexGrow: 1, flexShrink: 1, minWidth: 12}} />
+          <MaterialIcon name="arrow_forward" size={20} color={disabled ? 'rgba(255,255,255,0.55)' : arrowColor} />
+        </>
       ) : (
         <Text style={{fontSize: 16, fontWeight: '600', color: fg, textAlign: 'center', ...labelStyle}}>{label}</Text>
       )}
@@ -183,12 +286,13 @@ interface KycCheckboxProps {
  * Flutter `Checkbox` with `KycTheme.theme.checkboxTheme`
  * (selected -> primary fill, white check, 4px radius, transparent when unselected).
  */
+/** Groww-style rounded checkbox with 1FC primary fill. */
 export function KycCheckbox({
   value,
   onChanged,
-  size = 18,
-  borderColor = onSurface,
-  borderWidth = 2,
+  size = KycTheme.checkSize,
+  borderColor = KycTheme.border,
+  borderWidth = 1.5,
   activeColor = KycTheme.primary,
   disabled = false,
 }: KycCheckboxProps) {
@@ -197,15 +301,15 @@ export function KycCheckbox({
       style={{
         width: size,
         height: size,
-        borderRadius: 4,
+        borderRadius: KycTheme.radiusCheck,
         borderWidth: value ? 0 : borderWidth,
-        borderColor,
-        backgroundColor: value ? activeColor : 'transparent',
+        borderColor: disabled ? '#C5D0CE' : borderColor,
+        backgroundColor: value ? (disabled ? '#9BB3B1' : activeColor) : 'transparent',
         alignItems: 'center',
         justifyContent: 'center',
-        opacity: disabled ? 0.5 : 1,
+        opacity: disabled && !value ? 0.55 : 1,
       }}>
-      {value ? <MaterialIcon name="check" size={size - 2} color="#FFFFFF" /> : null}
+      {value ? <MaterialIcon name="check" size={Math.max(12, size - 8)} color="#FFFFFF" /> : null}
     </View>
   );
   if (onChanged == null || disabled) return body;

@@ -1,99 +1,116 @@
 import {ViewStyle} from 'react-native';
+import {AppFonts} from './fonts';
 
 /**
- * Design tokens from Figma (STOXBOX KYC)
- * Ref: https://www.figma.com/design/w5QdcmzaPUF1ZfruqPgaPV/Stoxbox
- * Port of lib/theme/kyc_theme.dart
+ * Design tokens — 1FC Concierge (Figma CLA5QXdDGbVQAGkD2Tv0vg)
+ * Primary teal #155653, soft grey inputs, lime CTA arrow #D6DF91.
+ * Typography: Poppins (same as Meon-CRM).
  */
 export const KycTheme = {
-  // Primary purple (Figma buttons / accents)
-  primary: '#6B21A8',
-  primaryDark: '#581C87',
-  primaryLight: '#7C3AED',
+  primary: '#155653',
+  primaryDark: '#093C3D',
+  primaryLight: '#1A6B67',
 
-  // Header & Send OTP button (spec)
-  headerDarkPurple: '#6B21A8',
-  buttonEnabledPurple: '#6C5CE7',
-  buttonDisabledPurple: '#D5CFF5',
+  fontRegular: AppFonts.regular,
+  fontMedium: AppFonts.medium,
+  fontBold: AppFonts.bold,
+  fontExtraBold: AppFonts.extraBold,
 
-  // Neutrals
-  background: '#F8FAFC',
+  headerDarkPurple: '#155653',
+  buttonEnabledPurple: '#155653',
+  buttonDisabledPurple: '#9BB3B1',
+
+  background: '#FFFFFF',
   surface: '#FFFFFF',
-  textPrimary: '#1E293B',
-  textSecondary: '#64748B',
-  border: '#E2E8F0',
+  inputFill: '#F4F4F4',
+  textPrimary: '#123F3D',
+  textSecondary: '#526C64',
+  border: '#E5E7EB',
+  linkBlue: '#2563EB',
   success: '#22C55E',
   white: '#FFFFFF',
   black: '#000000',
   red: '#F44336',
   transparent: 'transparent',
 
-  // Figma-aligned spacing (8px grid)
-  spacingXs: 4,
-  spacingSm: 8,
-  spacingMd: 12,
-  spacingLg: 16,
-  spacingXl: 20,
-  spacing2xl: 24,
-  spacing3xl: 32,
+  brandName: '1FCTrade',
+  brandAccent: '#D6DF91',
+  supportPhone: '+91 86557 02390',
+  supportPhoneTel: '+918655702390',
+  supportEmail: 'support@1fcsecurities.com',
+  copyright: '© 2026 1FC Securities Pvt Ltd',
 
-  // Figma-aligned radius
-  radiusSm: 8,
+  /** Design frame — Figma 1FC Concierge */
+  frameWidth: 390,
+  frameHeight: 844,
+
+  /** Groww-like spacing scale (light theme + 1FC colors) — slight breathing room */
+  spacingXs: 6,
+  spacingSm: 10,
+  spacingMd: 14,
+  spacingLg: 18,
+  spacingXl: 22,
+  spacing2xl: 26,
+  spacing3xl: 34,
+  spacingSection: 32,
+
+  radiusSm: 6,
   radiusMd: 12,
-  radiusLg: 16,
+  radiusLg: 14,
+  radiusCheck: 5,
 
-  // Figma typography (step titles / body)
   fontSizeCaption: 12,
   fontSizeBody: 14,
-  fontSizeBodyLg: 16,
+  fontSizeBodyLg: 15,
   fontSizeTitleSm: 18,
   fontSizeTitle: 22,
-  fontSizeHero: 24,
+  fontSizeHero: 26,
 
-  // Card shadow (Figma-style subtle)
+  checkSize: 22,
+
   cardShadow: {
     shadowColor: '#000000',
     shadowOpacity: 0.06,
-    shadowRadius: 12,
-    shadowOffset: {width: 0, height: 4},
-    elevation: 3,
+    shadowRadius: 10,
+    shadowOffset: {width: 0, height: 3},
+    elevation: 2,
   } as ViewStyle,
   cardShadowSm: {
     shadowColor: '#000000',
     shadowOpacity: 0.04,
-    shadowRadius: 8,
+    shadowRadius: 6,
     shadowOffset: {width: 0, height: 2},
-    elevation: 2,
+    elevation: 1,
   } as ViewStyle,
 
-  // Status bar style
   statusBar: {
     barStyle: 'dark-content' as const,
-    backgroundColor: 'transparent',
+    backgroundColor: '#FFFFFF',
   },
 
-  // Input decoration theme
   input: {
     borderRadius: 12,
-    borderColor: '#E2E8F0',
-    focusedBorderColor: '#6B21A8',
-    focusedBorderWidth: 2,
+    borderColor: '#E5E7EB',
+    focusedBorderColor: '#155653',
+    focusedBorderWidth: 1.5,
     errorBorderColor: '#F44336',
     paddingHorizontal: 16,
     paddingVertical: 14,
-    hintColor: '#64748B',
-    hintFontSize: 16,
+    hintColor: '#9CA3AF',
+    hintFontSize: 14,
+    minHeight: 52,
+    fill: '#F4F4F4',
   },
 
-  // Elevated button theme
   button: {
-    backgroundColor: '#6B21A8',
+    backgroundColor: '#155653',
     color: '#FFFFFF',
     paddingVertical: 16,
-    paddingHorizontal: 24,
+    paddingHorizontal: 20,
     borderRadius: 12,
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: '600' as const,
+    minHeight: 54,
   },
 };
 
@@ -154,7 +171,6 @@ export const MaterialColors = {
   white70: 'rgba(255,255,255,0.7)',
 };
 
-/** Color.withOpacity helper for hex colors. */
 export function withOpacity(hex: string, opacity: number): string {
   const h = hex.replace('#', '');
   const full =

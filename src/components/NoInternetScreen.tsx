@@ -18,10 +18,10 @@ export function NoInternetScreen({onRetry, isRetrying = false}: NoInternetScreen
           <View style={{height: 48}} />
           <View style={{alignItems: 'center'}}>
             <Image
-            source={AppAssets.stoxboxLogo}
-            style={{height: 96, width: 145, borderRadius: 12}}
-            resizeMode="contain"
-          />
+              source={AppAssets.brandLogo}
+              style={{height: 72, width: 220, borderRadius: 8}}
+              resizeMode="contain"
+            />
           </View>
           <View style={{flex: 1}} />
           <View

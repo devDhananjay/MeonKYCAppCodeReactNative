@@ -9,7 +9,7 @@ interface OtpInputProps {
 }
 
 /** Single OTP input field (used for mobile_otp to prevent overflow) */
-export function OtpInput({length = 6, onComplete, onChanged}: OtpInputProps) {
+export function OtpInput({length = 4, onComplete, onChanged}: OtpInputProps) {
   const [text, setText] = useState('');
   const [focused, setFocused] = useState(false);
 
@@ -37,8 +37,8 @@ export function OtpInput({length = 6, onComplete, onChanged}: OtpInputProps) {
       onBlur={() => setFocused(false)}
       style={{
         backgroundColor: KycTheme.surface,
-        borderRadius: 12,
-        borderWidth: focused ? 2 : 1.5,
+        borderRadius: KycTheme.radiusMd,
+        borderWidth: focused ? 1.5 : 1,
         borderColor: focused ? KycTheme.primary : KycTheme.border,
         paddingVertical: 15,
         paddingHorizontal: 12,
@@ -52,7 +52,7 @@ export function OtpInput({length = 6, onComplete, onChanged}: OtpInputProps) {
 }
 
 /** Six separate OTP boxes (used for email_otp per Figma) */
-export function OtpInputSixBoxes({length = 6, onComplete, onChanged}: OtpInputProps) {
+export function OtpInputSixBoxes({length = 4, onComplete, onChanged}: OtpInputProps) {
   const [values, setValues] = useState<string[]>(() => Array.from({length}, () => ''));
   const valuesRef = useRef<string[]>(values);
   const inputs = useRef<Array<{focus: () => void} | null>>([]);
@@ -143,11 +143,11 @@ export function OtpInputSixBoxes({length = 6, onComplete, onChanged}: OtpInputPr
             textAlign="center"
             maxLength={1}
             style={{
-              height: 50,
+              height: 48,
               padding: 0,
               backgroundColor: KycTheme.surface,
-              borderRadius: 12,
-              borderWidth: focusedIndex === i ? 2 : 1.5,
+              borderRadius: KycTheme.radiusMd,
+              borderWidth: focusedIndex === i ? 1.5 : 1,
               borderColor: focusedIndex === i ? KycTheme.primary : KycTheme.border,
               fontSize: 24,
               fontWeight: '600',

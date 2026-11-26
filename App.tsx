@@ -31,7 +31,7 @@ function ConnectivityBootstrap({children}: {children: React.ReactNode}) {
       cancelled = true;
     };
   }, [connectivity]);
-  if (!ready) return <View style={{flex: 1, backgroundColor: '#FFFFFF'}} />;
+  if (!ready) return <View style={{flex: 1, backgroundColor: '#10312E'}} />;
   return <>{children}</>;
 }
 
@@ -55,21 +55,23 @@ export default function App() {
     };
   }, []);
 
-  if (!started) return <View style={{flex: 1, backgroundColor: '#FFFFFF'}} />;
+  if (!started) return <View style={{flex: 1, backgroundColor: '#10312E'}} />;
 
   return (
     <SafeAreaProvider>
-      <StatusBar barStyle="dark-content" />
-      <AppStoreProvider>
-        <ConnectivityProvider>
-          <ConnectivityBootstrap>
-            <AppConnectivityGate>
-              <AppNavigator />
-            </AppConnectivityGate>
-          </ConnectivityBootstrap>
-        </ConnectivityProvider>
-      </AppStoreProvider>
-      <AppToast />
+      <StatusBar barStyle="light-content" />
+      <View style={{flex: 1, backgroundColor: '#10312E'}}>
+        <AppStoreProvider>
+          <ConnectivityProvider>
+            <ConnectivityBootstrap>
+              <AppConnectivityGate>
+                <AppNavigator />
+              </AppConnectivityGate>
+            </ConnectivityBootstrap>
+          </ConnectivityProvider>
+        </AppStoreProvider>
+        <AppToast />
+      </View>
     </SafeAreaProvider>
   );
 }

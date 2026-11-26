@@ -32,6 +32,8 @@ interface LoadingButtonProps {
   height?: number;
   /** Icon to show before label (optional) */
   icon?: MaterialIconName;
+  /** When true, show trailing arrow (Figma primary CTA) when enabled */
+  trailingArrow?: boolean;
   /** Text style for label */
   textStyle?: TextStyle;
   /** Loading spinner color (default: white) */
@@ -48,13 +50,14 @@ export function LoadingButton({
   width,
   height = 48,
   icon,
+  trailingArrow = false,
   textStyle,
   spinnerColor = '#FFFFFF',
 }: LoadingButtonProps) {
   const disabled = isLoading || onPressed == null;
   const s: ButtonStyleLike = style ?? {
     backgroundColor: KycTheme.primary,
-    disabledBackgroundColor: withOpacity(KycTheme.primary, 0.6),
+    disabledBackgroundColor: KycTheme.buttonDisabledPurple,
     borderRadius: KycTheme.radiusMd,
     elevation: 0,
   };
@@ -97,6 +100,12 @@ export function LoadingButton({
             </>
           ) : null}
           <Text style={labelStyle}>{label}</Text>
+          {trailingArrow && !disabled ? (
+            <>
+              <View style={{width: 8}} />
+              <MaterialIcon name="arrow_forward_ios" color="#FFFFFF" size={14} />
+            </>
+          ) : null}
         </View>
       )}
     </Pressable>

@@ -39,6 +39,9 @@ export class WebViewController {
    * `controller.evaluateJavascript(source: ...)`: evaluates [source] as a script; if it contains a
    * top-level `return` (function-body style, as used by some Dart call sites) it is evaluated as a
    * function body instead. Resolves with the JSON-serialisable result (null when undefined).
+   *
+   * Important: does NOT use `eval` / `new Function`. CAMS Account Aggregator CSP blocks
+   * `unsafe-eval`, which previously made every evaluate() fail with a CSP error.
    */
   evaluate(source: string, timeoutMs = 15000): Promise<any> {
     const w = this.ref?.current;
@@ -50,16 +53,26 @@ export class WebViewController {
         reject(new Error('evaluateJavascript timed out'));
       }, timeoutMs);
       this.pending.set(id, {resolve, reject, timer});
+
+      const trimmed = source.trim();
+      // Function-body style (has `return`, not already an IIFE/expression).
+      const looksLikeFunctionBody =
+        /(?:^|[\n;])\s*return\b/.test(trimmed) &&
+        !trimmed.startsWith('(') &&
+        !trimmed.startsWith('!') &&
+        !trimmed.startsWith('void');
+
+      const runner = looksLikeFunctionBody
+        ? `var __v = (function(){\n${source}\n})();`
+        : `var __v = (${source});`;
+
       const js = `(function(){
   var __id = ${id};
   function __post(ok, v) {
     try { window.ReactNativeWebView.postMessage(JSON.stringify({__meon: 'rpc', id: __id, ok: ok, value: v})); } catch (e) {}
   }
   try {
-    var __src = ${JSON.stringify(source)};
-    var __v;
-    try { __v = (0, eval)(__src); }
-    catch (e1) { if (e1 instanceof SyntaxError) { __v = (new Function(__src))(); } else { throw e1; } }
+    ${runner}
     __post(true, __v === undefined ? null : __v);
   } catch (e) { __post(false, String((e && e.message) || e)); }
 })();
