@@ -566,13 +566,36 @@ export const ESIGN_BLOB_DOWNLOAD_HOOK_JS = `
 export const RESET_ESIGN_GESTURE_JS =
   'try { window.__meonUserGestureForDownload = false; window.__meonGesturePosted = false; } catch(e) {}';
 
-/** RN-only: forwards `window.close()` of popup windows (Flutter `onCloseWindow`) to native. */
+/**
+ * RN-only: popup bridge for Digio RPD.
+ * Flutter binds the popup via `windowId` so `window.opener` works. RN loads a
+ * detached WebView, so we shim opener + window.close and forward to native.
+ */
 export const POPUP_CLOSE_HOOK_JS = `
 (function() {
   try {
     window.close = function() {
       try { window.ReactNativeWebView.postMessage(JSON.stringify({ __meon: 'closeWindow' })); } catch (e) {}
     };
+  } catch (e) {}
+  try {
+    if (!window.opener) {
+      window.opener = {
+        postMessage: function(data, targetOrigin) {
+          try {
+            window.ReactNativeWebView.postMessage(JSON.stringify({
+              __meon: 'openerMsg',
+              data: data,
+              origin: targetOrigin || '*'
+            }));
+          } catch (e) {}
+        },
+        closed: false,
+        location: { href: '', reload: function() {} },
+        focus: function() {},
+        blur: function() {}
+      };
+    }
   } catch (e) {}
 })();
 `;

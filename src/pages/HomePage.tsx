@@ -544,6 +544,14 @@ export function HomePage(props: Props) {
     await s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, queryString);
     if (!mounted()) return false;
     if (s.invalidUserSession) {
+      // After RPD/payment WebView return, do not clear tokens → login screen.
+      // Keep the return/retry UI so the user can refresh without losing the journey.
+      if (s.isReturningFromWebView || s.rpdSuccessReturn) {
+        debugPrint(
+          '[HomePage] Invalid session during WebView/RPD return — not clearing to login',
+        );
+        return false;
+      }
       const recovered = await recoverInvalidSessionViaSso(s);
       if (!mounted()) return false;
       // Unauth workflow loaded — callers should treat this as no authenticated context.
@@ -683,7 +691,20 @@ export function HomePage(props: Props) {
         await fetchContextAndRecoverIfNeeded(s, queryString);
 
         // Token cleared / session invalid → show unauth workflow current step.
+        // Never do this while returning from RPD/WebView — that flashes the login screen
+        // right after payment instead of advancing to the next KYC step.
         if (!(await StorageService.hasAccessToken()) || !isMap(s.fieldsWithAuth)) {
+          if (s.isReturningFromWebView || s.rpdSuccessReturn || isRpdSuccessCompletionReturn()) {
+            debugPrint(
+              '[HomePage] Auth/context missing during WebView/RPD return — keeping return UI (not login)',
+            );
+            setState(() => {
+              h.webViewReturnError = friendlyApiErrorMessage(
+                s.errorWithAuth ?? 'Something went wrong after payment. Please try again.',
+              );
+            });
+            return;
+          }
           if (!isMap(s.fields)) {
             await s.fetchWorkflowFields(widget.company, widget.workflowName);
           }
@@ -693,7 +714,8 @@ export function HomePage(props: Props) {
 
         // Cold start still on mobile/email OTP → show login (mobile entry), not Enter OTP.
         // Users expect the number screen by default; leftover OTP sessions feel like a bug.
-        if (!s.isReturningFromWebView) {
+        // Skip after WebView/RPD return — never wipe session back to login post-payment.
+        if (!s.isReturningFromWebView && !s.rpdSuccessReturn && !isRpdSuccessCompletionReturn()) {
           const bootCtx =
             isMap(s.fieldsWithAuth) && isMap(s.fieldsWithAuth.context) ? s.fieldsWithAuth.context : null;
           const bootPos = (toStrOrNull(bootCtx?.position) ?? '').toLowerCase();
@@ -852,10 +874,23 @@ export function HomePage(props: Props) {
           if (mounted()) {
             await checkAndHandleRedirect(s);
             if (!mounted()) navigatingAway = true;
-            // If no redirect, navigate to refresh the page with updated data
+            // If no redirect, navigate to refresh the page with updated data.
+            // Also refresh when an RPD redirect was suppressed after payment success
+            // (otherwise Home stays on the stale Bank Verification step forever).
             if (mounted()) {
               const resp = s.fieldsWithAuth;
-              if (!isMap(resp) || resp.redirect !== true) {
+              const stillRpdAfterSuccess =
+                isMap(resp) &&
+                resp.redirect === true &&
+                isRpdRedirectUrl(toStrOrNull(resp.url) ?? '') &&
+                isRpdSuccessCompletionReturn();
+              if (stillRpdAfterSuccess) {
+                // Do not goTo(login-capable remount). Keep auth and refresh in place.
+                debugPrint('[HomePage] RPD redirect suppressed after success — refreshing Home UI in place');
+                s.setReturningFromWebView(false);
+                stopReturnFlowTimers();
+                rerender();
+              } else if (!isMap(resp) || resp.redirect !== true) {
                 debugPrint('[HomePage] Navigating to refresh page after step completion');
                 navigatingAway = true;
                 goTo(`/${widget.company}/${widget.workflowName}`);
@@ -1029,11 +1064,11 @@ export function HomePage(props: Props) {
   }
 
   async function checkAndHandleRedirect(s: AppStore): Promise<void> {
-    const response = s.fieldsWithAuth;
+    let response = s.fieldsWithAuth;
     if (isMap(response)) {
-      const shouldRedirect = response.redirect === true;
-      const redirectUrl = toStrOrNull(response.url);
-      const msg = toStrOrNull(response.msg) ?? '';
+      let shouldRedirect = response.redirect === true;
+      let redirectUrl = toStrOrNull(response.url);
+      let msg = toStrOrNull(response.msg) ?? '';
 
       // Check if already processed
       const alreadyHasVerifyParam = 'verify' in queryParams || 'verifyCompleted' in queryParams;
@@ -1045,14 +1080,73 @@ export function HomePage(props: Props) {
       }
 
       // Payment succeeded — backend sometimes still returns a fresh RPD URL.
+      // Do not reopen RPD; poll get-context until next step / non-RPD redirect arrives.
       if (
         shouldRedirect &&
         redirectUrl != null &&
         isRpdRedirectUrl(redirectUrl) &&
         isRpdSuccessCompletionReturn()
       ) {
-        debugPrint('[HomePage] Skipping RPD WebView after success — waiting for next step');
-        return;
+        debugPrint('[HomePage] Skipping RPD WebView after success — retrying get-context for next step');
+        // Keep return flag so UI stays on loader (not login) during retries.
+        s.setReturningFromWebView(true);
+        for (let attempt = 1; attempt <= 5 && mounted(); attempt++) {
+          await delay(2000);
+          if (!mounted()) return;
+          debugPrint(`[HomePage] RPD success get-context retry ${attempt}/5`);
+          await s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, '');
+          if (s.invalidUserSession) {
+            debugPrint('[HomePage] RPD retry hit invalid session — not clearing to login');
+            setState(() => {
+              h.webViewReturnError = friendlyApiErrorMessage(
+                s.errorWithAuth ?? 'Session error after payment. Please try again.',
+              );
+            });
+            return;
+          }
+          const next = s.fieldsWithAuth;
+          if (!isMap(next)) continue;
+          if (responseIndicatesKycCompleted(next)) {
+            s.setRpdSuccessReturn(false);
+            await navigateToKycCompletedIfNeeded(s);
+            return;
+          }
+          const nextRedirect = next.redirect === true;
+          const nextUrl = toStrOrNull(next.url) ?? '';
+          if (!nextRedirect) {
+            // Next in-app step ready — stay authenticated, refresh UI (no login).
+            s.setRpdSuccessReturn(false);
+            s.setReturningFromWebView(false);
+            stopReturnFlowTimers();
+            if (mounted()) rerender();
+            return;
+          }
+          if (nextUrl.length > 0 && !isRpdRedirectUrl(nextUrl)) {
+            s.setRpdSuccessReturn(false);
+            // Fall through to open the next non-RPD redirect below.
+            break;
+          }
+        }
+        response = s.fieldsWithAuth;
+        if (
+          isMap(response) &&
+          response.redirect === true &&
+          isRpdRedirectUrl(toStrOrNull(response.url) ?? '')
+        ) {
+          debugPrint('[HomePage] RPD still pending on backend after retries — staying on Home');
+          s.setReturningFromWebView(false);
+          stopReturnFlowTimers();
+          if (mounted()) rerender();
+          return;
+        }
+        // Refresh locals so fall-through uses the latest non-RPD redirect.
+        if (!isMap(response)) {
+          s.setReturningFromWebView(false);
+          return;
+        }
+        shouldRedirect = response.redirect === true;
+        redirectUrl = toStrOrNull(response.url);
+        msg = toStrOrNull(response.msg) ?? '';
       }
 
       // DigiLocker just completed — get-context already ran with verify=digilocker + save.

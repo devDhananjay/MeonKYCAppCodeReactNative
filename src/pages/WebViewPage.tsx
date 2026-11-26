@@ -1186,10 +1186,13 @@ export function WebViewPage(props: Props) {
 
   function startReversePennyPolling(): void {
     if (f.reversePennyPollTimer != null) return;
+    if (f.redirectHandled || f.rpdSuccessHandled) return;
     f.reversePennyPollAttempts = 0;
-    // Poll every 5 seconds to let the page re-evaluate payment status and redirect when ready
+    // Poll every 5 seconds to let the page re-evaluate payment status and redirect when ready.
+    // RN needs this: Digio popup has no real window.opener, so the main page may never
+    // self-navigate after UPI return unless we reload.
     f.reversePennyPollTimer = setInterval(async () => {
-      if (!isReversePennyDropFlow() || f.redirectHandled || !f.mounted) {
+      if (!isReversePennyDropFlow() || f.redirectHandled || f.rpdSuccessHandled || !f.mounted) {
         if (f.reversePennyPollTimer != null) clearInterval(f.reversePennyPollTimer);
         f.reversePennyPollTimer = null;
         return;
@@ -1211,10 +1214,8 @@ export function WebViewPage(props: Props) {
         if (f.reversePennyPollTimer != null) clearInterval(f.reversePennyPollTimer);
         f.reversePennyPollTimer = null;
       }
-    });
+    }, 5000);
   }
-  // (Dart keeps this polling helper but never starts it; referenced so lint treats it as used.)
-  void startReversePennyPolling;
   void maybeReloadAfterRpdSigningCompleted;
 
   // ---------------------------------------------------------------------------
@@ -2548,20 +2549,28 @@ export function WebViewPage(props: Props) {
     }
   }
 
-  /** `onCloseWindow` – hide popup overlay, reload main page for Digio eSign. */
+  /** `onCloseWindow` – hide popup overlay, reload main page for Digio eSign / RPD. */
   function onCloseWindow(): void {
     // Popup window closed – hide overlay
     if (f.popupOpen) {
       f.popupOpen = false;
       f.popupUrl = null;
       rerender();
-      // For flows that rely on Digio-style popups (Reverse Penny Drop, Digio eSign),
-      // after the popup closes, reload main page so it can fetch updated success state / params.
-      if (isDigioEsignFlow() && ctrl.isReady && !f.redirectHandled && !f.rpdSuccessHandled) {
-        setTimeout(async () => {
+      // Digio popups (RPD + eSign): after popup closes, reload main page so it can
+      // pick up success params. Flutter gets this via real window.opener; RN does not.
+      const needsMainReload =
+        (isDigioEsignFlow() || isReversePennyDropFlow()) &&
+        ctrl.isReady &&
+        !f.redirectHandled &&
+        !f.rpdSuccessHandled;
+      if (needsMainReload) {
+        setTimeout(() => {
           if (!f.mounted || f.redirectHandled || f.rpdSuccessHandled) return;
           debugPrint('[WebView] Popup closed - reloading main page to fetch success state with params');
           ctrl.reload();
+          if (isReversePennyDropFlow()) {
+            startReversePennyPolling();
+          }
         }, 500);
       }
     }
@@ -2689,6 +2698,22 @@ export function WebViewPage(props: Props) {
       case 'closeWindow':
         if (isPopup) onCloseWindow();
         break;
+      case 'openerMsg':
+        // Digio popup → opener.postMessage. Forward into the main WebView so the
+        // RPD page can advance (Flutter gets this for free via windowId binding).
+        if (isPopup && ctrl.isReady && !f.redirectHandled && !f.rpdSuccessHandled) {
+          try {
+            const payload = JSON.stringify(msg.data ?? null);
+            const origin = JSON.stringify(String(msg.origin ?? '*'));
+            ctrl.inject(
+              `try { window.dispatchEvent(new MessageEvent('message', { data: ${payload}, origin: ${origin} })); } catch (e) {}`,
+            );
+            debugPrint('[WebView] Forwarded popup opener message to main WebView');
+          } catch (err) {
+            debugPrint(`[WebView] Failed to forward opener message: ${err}`);
+          }
+        }
+        break;
       default:
         break;
     }
@@ -2745,9 +2770,15 @@ export function WebViewPage(props: Props) {
       if (state === 'active') {
         if (isReversePennyDropFlow() && f.upiAppLaunched) {
           f.upiAppLaunched = false;
-          // Auto-reload/polling disabled temporarily to avoid hard refresh loops
-          // while user is still interacting with the RPD flow.
-          // Completion handling is handled via query-param capture.
+          if (f.redirectHandled || f.rpdSuccessHandled) return;
+          // Flutter relies on Digio popup ↔ opener to advance after UPI. RN has no
+          // real opener, so poll/reload the main RPD page when returning from UPI.
+          debugPrint('[WebView] App resumed after RPD payment — starting refresh poll');
+          setTimeout(() => {
+            if (!f.mounted || f.redirectHandled || f.rpdSuccessHandled) return;
+            void reloadWebViewInternal({showToast: false});
+            startReversePennyPolling();
+          }, 1500);
         } else if (f.paymentAppLaunched) {
           // For iOS: auto-reload when returning from any payment app
           f.paymentAppLaunched = false;
