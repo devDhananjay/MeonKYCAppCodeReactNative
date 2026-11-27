@@ -1,4 +1,4 @@
-package com.bpwealth.stoxbox
+package com.meon.kyc
 
 import android.app.Application
 import com.facebook.react.PackageList

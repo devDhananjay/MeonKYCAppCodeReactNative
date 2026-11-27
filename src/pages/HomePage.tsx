@@ -45,6 +45,7 @@ import {
   handleTapOutsideForDateInputs,
 } from '../components/FormFieldWidget';
 import {AadharImagePreview} from '../components/AadharImagePreview';
+import {PanCardShell} from '../components/PanCardDummy';
 import {OtpResendControls} from '../components/OtpVerifySection';
 import {ExpansionTile} from '../components/ExpansionTile';
 import {BpWealthTariffPdfPreviewDialog} from '../components/BpWealthTariffPdfPreviewDialog';
@@ -6244,106 +6245,133 @@ export function HomePage(props: Props) {
           backgroundColor: KycTheme.surface,
         }}>
         <View style={{alignItems: 'stretch'}}>
-          {isPanKycStep(position, pageLabel) && h.panStepApiFeedback.trim().length > 0 ? (
-            <View
-              style={{
-                alignSelf: 'stretch',
-                marginBottom: 12,
-                paddingHorizontal: 12,
-                paddingVertical: 10,
-                backgroundColor: h.panStepApiFeedbackIsError ? MaterialColors.redShade50 : MaterialColors.greenShade50,
-                borderRadius: 8,
-                borderWidth: 1,
-                borderColor: h.panStepApiFeedbackIsError ? MaterialColors.redShade300 : GREEN_300,
-              }}>
-              <Text
-                style={{
-                  color: h.panStepApiFeedbackIsError ? MaterialColors.redShade900 : GREEN_900,
-                  fontSize: 14,
-                  fontWeight: '500',
-                }}>
-                {h.panStepApiFeedback}
-              </Text>
-            </View>
-          ) : null}
-          {hasAadharImage ? (
-            <>
-              <View style={{height: 8}} />
-              <AadharImagePreview base64={aadharImageBase64} url={aadharImageUrl} />
-              <View style={{height: 16}} />
-            </>
-          ) : null}
-          {/* Segments page order: Trading experience → Segments → Declarations → Continue */}
-          {isSegmentsScreen ? (
-            <>
-              {formRows}
-              {formRows.length > 0 ? <View style={{height: 28}} /> : null}
-              <SegmentsSelection
-                fields={segmentOptionFields as AnyMap[]}
-                formData={formNotifier.formData}
-                onChange={(name, value) => {
-                  formNotifier.handleChange(name, value, {type: 'checkbox'});
-                  rerender();
-                }}
-                onViewBrokeragePlan={
-                  kShowViewBrokeragePlan
-                    ? () => {
-                        h.brokeragePlanDialogVisible = true;
-                        rerender();
-                      }
-                    : null
-                }
-                hasBrokeragePlanSelected={
-                  !kShowViewBrokeragePlan ||
-                  h.segmentsBrokerageUserConfirmed ||
-                  toStr(formNotifier.formData.brokerage_plan).trim().length > 0
-                }
-                showContinue={false}
-              />
-              {segmentDeclarationFields.length > 0 ? (
-                <View style={{marginTop: 28}}>
+          {(() => {
+            const panStepCard =
+              isPanKycStep(position, pageLabel) || KD.isDetailspanKycStep(position, pageLabel);
+            const panFeedback =
+              isPanKycStep(position, pageLabel) && h.panStepApiFeedback.trim().length > 0 ? (
+                <View
+                  style={{
+                    alignSelf: 'stretch',
+                    marginBottom: 12,
+                    paddingHorizontal: 12,
+                    paddingVertical: 10,
+                    backgroundColor: h.panStepApiFeedbackIsError
+                      ? MaterialColors.redShade50
+                      : MaterialColors.greenShade50,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: h.panStepApiFeedbackIsError ? MaterialColors.redShade300 : GREEN_300,
+                  }}>
+                  <Text
+                    style={{
+                      color: h.panStepApiFeedbackIsError ? MaterialColors.redShade900 : GREEN_900,
+                      fontSize: 14,
+                      fontWeight: '500',
+                    }}>
+                    {h.panStepApiFeedback}
+                  </Text>
+                </View>
+              ) : null;
+            const aadharBlock = hasAadharImage ? (
+              <>
+                <View style={{height: 8}} />
+                <AadharImagePreview base64={aadharImageBase64} url={aadharImageUrl} />
+                <View style={{height: 16}} />
+              </>
+            ) : null;
+
+            if (isSegmentsScreen) {
+              return (
+                <>
+                  {panFeedback}
+                  {aadharBlock}
+                  {formRows}
+                  {formRows.length > 0 ? <View style={{height: 28}} /> : null}
                   <SegmentsSelection
-                    fields={segmentDeclarationFields as AnyMap[]}
+                    fields={segmentOptionFields as AnyMap[]}
                     formData={formNotifier.formData}
                     onChange={(name, value) => {
                       formNotifier.handleChange(name, value, {type: 'checkbox'});
                       rerender();
                     }}
+                    onViewBrokeragePlan={
+                      kShowViewBrokeragePlan
+                        ? () => {
+                            h.brokeragePlanDialogVisible = true;
+                            rerender();
+                          }
+                        : null
+                    }
+                    hasBrokeragePlanSelected={
+                      !kShowViewBrokeragePlan ||
+                      h.segmentsBrokerageUserConfirmed ||
+                      toStr(formNotifier.formData.brokerage_plan).trim().length > 0
+                    }
                     showContinue={false}
-                    sectionTitle="Declarations"
                   />
-                </View>
-              ) : null}
-              <View style={{height: 28}} />
-              <ElevatedButton
-                fullWidth
-                minHeight={54}
-                paddingVertical={16}
-                paddingHorizontal={20}
-                borderRadius={12}
-                trailingArrow={!submitCtaDisabled && !h.submitLoading}
-                arrowColor={KycTheme.brandAccent}
-                loading={h.submitLoading}
-                label="Continue"
-                backgroundColor={submitCtaDisabled ? KycTheme.buttonDisabledPurple : KycTheme.primary}
-                disabledBackgroundColor={KycTheme.buttonDisabledPurple}
-                onPress={
-                  submitCtaDisabled
-                    ? null
-                    : () => {
-                        debugPrint(`[HomePage] Segments Continue clicked! isAuth=${isAuth}`);
-                        if (isAuth) {
-                          void handleCommonSubmit(false);
-                        } else {
-                          void handleSubmit(false);
-                        }
-                      }
-                }
-              />
-            </>
-          ) : (
-            formRows
-          )}
+                  {segmentDeclarationFields.length > 0 ? (
+                    <View style={{marginTop: 28}}>
+                      <SegmentsSelection
+                        fields={segmentDeclarationFields as AnyMap[]}
+                        formData={formNotifier.formData}
+                        onChange={(name, value) => {
+                          formNotifier.handleChange(name, value, {type: 'checkbox'});
+                          rerender();
+                        }}
+                        showContinue={false}
+                        sectionTitle="Declarations"
+                      />
+                    </View>
+                  ) : null}
+                  <View style={{height: 28}} />
+                  <ElevatedButton
+                    fullWidth
+                    minHeight={54}
+                    paddingVertical={16}
+                    paddingHorizontal={20}
+                    borderRadius={12}
+                    trailingArrow={!submitCtaDisabled && !h.submitLoading}
+                    arrowColor={KycTheme.brandAccent}
+                    loading={h.submitLoading}
+                    label="Continue"
+                    backgroundColor={submitCtaDisabled ? KycTheme.buttonDisabledPurple : KycTheme.primary}
+                    disabledBackgroundColor={KycTheme.buttonDisabledPurple}
+                    onPress={
+                      submitCtaDisabled
+                        ? null
+                        : () => {
+                            debugPrint(`[HomePage] Segments Continue clicked! isAuth=${isAuth}`);
+                            if (isAuth) {
+                              void handleCommonSubmit(false);
+                            } else {
+                              void handleSubmit(false);
+                            }
+                          }
+                    }
+                  />
+                </>
+              );
+            }
+
+            if (panStepCard) {
+              return (
+                <PanCardShell>
+                  {panFeedback}
+                  {aadharBlock}
+                  {formRows}
+                </PanCardShell>
+              );
+            }
+
+            return (
+              <>
+                {panFeedback}
+                {aadharBlock}
+                {formRows}
+              </>
+            );
+          })()}
           {nomineeOptOutOtp && pickedOtpField != null ? (
             <>
               <View style={{height: 4}} />

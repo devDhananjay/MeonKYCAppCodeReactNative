@@ -9,7 +9,7 @@
       "client_info": {
         "mobilesdk_app_id": "1:1077626154170:android:dd3a513aef1bb4cc4f6683",
         "android_client_info": {
-          "package_name": "com.bpwealth.stoxbox"
+          "package_name": "com.meon.kyc"
         }
       },
       "oauth_client": [
@@ -34,7 +34,7 @@
               "client_id": "1077626154170-es9hivvnhu47uscieen8cgj8aq1afg7g.apps.googleusercontent.com",
               "client_type": 2,
               "ios_info": {
-                "bundle_id": "com.bpwealth.stoxbox"
+                "bundle_id": "com.meon.kyc"
               }
             }
           ]

@@ -84,6 +84,12 @@ const kEsignLoadTimeoutMs = 45000;
 /** CAMS AA pages (OTP etc.) often keep resources open past a normal HTML load. */
 const kAaLoadTimeoutMs = 60000;
 
+/** Our KYC web hosts (legacy Meon/Stoxbox + Infinn). */
+function isOurKycHost(host: string): boolean {
+  const h = host.toLowerCase();
+  return h.includes('meon.co.in') || h.includes('stoxbox.in') || h.includes('infinn.in');
+}
+
 interface Props {
   url: string;
   title?: string;
@@ -237,7 +243,7 @@ export function WebViewPage(props: Props) {
     const host = uri.host.toLowerCase();
     const path = uri.path.toLowerCase();
     return (
-      (host.includes('meon.co.in') || host.includes('stoxbox.in')) &&
+      isOurKycHost(host) &&
       path.includes('/cloudesign/document-')
     );
   }
@@ -369,7 +375,7 @@ export function WebViewPage(props: Props) {
     const path = uri.path.toLowerCase();
     const query = uri.query.toLowerCase();
     return (
-      (host.includes('meon.co.in') || host.includes('stoxbox.in') || host.includes('digio.in')) &&
+      (isOurKycHost(host) || host.includes('digio.in')) &&
       (path.includes('reverse_pennydrop') ||
         path.includes('reversepennydrop') ||
         query.includes('reverse_pennydrop') ||
@@ -402,7 +408,7 @@ export function WebViewPage(props: Props) {
     const host = uri.host.toLowerCase();
     const path = uri.path.toLowerCase();
     return (
-      (host.includes('meon.co.in') || host.includes('stoxbox.in')) &&
+      isOurKycHost(host) &&
       path.includes('/digio/cloud-esign/')
     );
   }
@@ -493,7 +499,7 @@ export function WebViewPage(props: Props) {
   function isOurFrontendHost(host: string): boolean {
     const h = host.toLowerCase();
     return (
-      ((h.includes('meon.co.in') || h.includes('stoxbox.in')) &&
+      (isOurKycHost(h) &&
         !h.includes('api.') &&
         !h.includes('accounts.') &&
         !h.includes('digilocker.') &&
@@ -603,7 +609,7 @@ export function WebViewPage(props: Props) {
 
     const isWorkflowPath = isOurWorkflowPath(path);
     const isOurFrontend =
-      (host.includes('meon.co.in') || host.includes('stoxbox.in')) &&
+      isOurKycHost(host) &&
       !host.includes('ipv.') &&
       !host.includes('api.') &&
       !host.includes('digilocker.') &&
@@ -1439,7 +1445,7 @@ export function WebViewPage(props: Props) {
 
     const host = uri.host.toLowerCase();
     const isOurDomain =
-      (host.includes('meon.co.in') || host.includes('stoxbox.in')) &&
+      isOurKycHost(host) &&
       !host.includes('api.') &&
       !host.includes('accounts.');
 
@@ -1794,11 +1800,10 @@ export function WebViewPage(props: Props) {
 
     // Only update preserved routing params from our main frontend domains
     const isMainFrontendHost =
-      (host.includes('meon.co.in') &&
+      (isOurKycHost(host) &&
         !host.includes('digilocker.') &&
         !host.includes('api.') &&
         !host.includes('accounts.')) ||
-      host.includes('stoxbox.in') ||
       host.includes('localhost');
 
     if (isMainFrontendHost) {
@@ -1814,9 +1819,8 @@ export function WebViewPage(props: Props) {
     }
 
     const isFrontendUrl =
-      host.includes('stoxbox.in') ||
-      (host.includes('meon.co.in') &&
-        !host.includes('digilocker.meon.co.in') &&
+      (isOurKycHost(host) &&
+        !host.includes('digilocker.') &&
         !host.includes('api.') &&
         !host.includes('accounts.')) ||
       host.includes('localhost');
@@ -1827,10 +1831,9 @@ export function WebViewPage(props: Props) {
     const initialUri = uriTryParse(props.url);
     const initialHost = initialUri?.host.toLowerCase() ?? '';
     const initialWasVerifyPage =
-      (initialHost.includes('stoxbox.in') ||
-        (initialHost.includes('meon.co.in') &&
-          !initialHost.includes('digilocker') &&
-          !initialHost.includes('ext-'))) &&
+      (isOurKycHost(initialHost) &&
+        !initialHost.includes('digilocker') &&
+        !initialHost.includes('ext-')) &&
       initialUri != null &&
       'verify' in initialUri.queryParameters;
     const initialWasIpvOrFace = isIpvOrFaceFinderUrl(props.url);

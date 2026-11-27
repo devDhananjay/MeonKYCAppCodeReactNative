@@ -31,14 +31,14 @@ function AcceptedCheck({size = L.terms.checkbox}: {size?: number}) {
   );
 }
 
-/** 1FCTrade logo badge — Figma 154×52 */
+/** Infinn logo badge */
 export function OnboardingLogo() {
   return (
     <Image
       source={AppAssets.brandLogo}
       style={{height: L.logo.height, width: L.logo.width}}
       resizeMode="contain"
-      accessibilityLabel="1FCTrade"
+      accessibilityLabel="Infinn"
     />
   );
 }

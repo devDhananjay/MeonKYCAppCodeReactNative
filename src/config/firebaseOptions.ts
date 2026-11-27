@@ -27,6 +27,6 @@ export const DefaultFirebaseOptions = {
     storageBucket: 'stoxbox-5daa8.appspot.com',
     iosClientId:
       '1077626154170-es9hivvnhu47uscieen8cgj8aq1afg7g.apps.googleusercontent.com',
-    iosBundleId: 'com.bpwealth.stoxbox',
+    iosBundleId: 'com.meon.kyc',
   },
 };

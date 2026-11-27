@@ -1,4 +1,4 @@
-package com.bpwealth.stoxbox
+package com.meon.kyc
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
@@ -9,7 +9,7 @@ import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 
 /**
- * Port of the Flutter MethodChannel "com.bpwealth.stoxbox/payment" (MainActivity.kt):
+ * Port of the Flutter MethodChannel "com.meon.kyc/payment" (MainActivity.kt):
  *   launchIntentUrl(intentUrl) -> Boolean
  *   launchUpi(dataUri, packageName?) -> Boolean
  */

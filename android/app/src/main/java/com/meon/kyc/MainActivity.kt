@@ -1,4 +1,4 @@
-package com.bpwealth.stoxbox
+package com.meon.kyc
 
 import com.facebook.react.ReactActivity
 import com.facebook.react.ReactActivityDelegate

@@ -9,8 +9,7 @@ interface KycBrandHeaderProps {
 }
 
 /**
- * Figma Mobile Individual header:
- * white bar + green logo badge left (logo asset already has green fill).
+ * Brand header: white bar + Infinn logo left.
  */
 export function KycBrandHeader({trailing}: KycBrandHeaderProps) {
   const insets = useSafeAreaInsets();
@@ -34,7 +33,7 @@ export function KycBrandHeader({trailing}: KycBrandHeaderProps) {
         }}>
         <Image
           source={AppAssets.brandLogo}
-          style={{height: 52, width: 154}}
+          style={{height: 40, width: 160}}
           resizeMode="contain"
           accessibilityLabel={KycTheme.brandName}
         />
