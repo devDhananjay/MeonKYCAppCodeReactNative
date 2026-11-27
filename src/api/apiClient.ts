@@ -66,11 +66,15 @@ class ApiClientClass {
         request.headers.Authorization = `Bearer ${token}`;
         const csrf = BaseAPI.csrfFromJwtAccessToken(token);
         if (csrf != null) request.headers['X-CSRF-TOKEN'] = csrf;
-        const sessionId = BaseAPI.sessionIdFromJwtAccessToken(token);
-        if (sessionId != null) {
-          request.headers.Cookie = `session_id=${sessionId}`;
-        }
-        debugPrint(`[API MULTIPART] Authorization header set (token length: ${token.length})`);
+        const cookieParts = [`journey_access_token=${token}`];
+        const sessionId =
+          StorageService.getJourneySessionId() ??
+          BaseAPI.sessionIdFromJwtAccessToken(token);
+        if (sessionId != null) cookieParts.push(`session_id=${sessionId}`);
+        request.headers.Cookie = cookieParts.join('; ');
+        debugPrint(
+          `[API MULTIPART] Authorization header set (token length: ${token.length}, sessionId=${sessionId != null})`,
+        );
       } else {
         debugPrint('[API MULTIPART] WARNING: No access token in storage');
       }

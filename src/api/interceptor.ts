@@ -83,20 +83,32 @@ export const ApiInterceptor = {
           response = await fn();
           debugPrint(`[ApiInterceptor] Retry response status: ${response.statusCode}`);
         } else {
-          debugPrint('[ApiInterceptor] Refresh failed - clearing session');
+          // Pre-login / journey-only JWT has no refresh token. Clearing storage here
+          // wipes the journey cookie mid Send-OTP and surfaces a fake session-expired error.
+          const hadRefresh = await StorageService.getRefreshToken();
+          if (hadRefresh != null && hadRefresh.length > 0) {
+            debugPrint('[ApiInterceptor] Refresh failed - clearing session');
+            await StorageService.clearAll();
+            Fluttertoast.showToast({
+              msg: 'Session expired. Please sign in again.',
+              gravity: 'TOP',
+            });
+          } else {
+            debugPrint(
+              '[ApiInterceptor] Refresh failed with no refresh token — leaving journey/session intact for caller',
+            );
+          }
+        }
+      } catch (e) {
+        debugPrint(`[ApiInterceptor] Refresh exception: ${e}`);
+        const hadRefresh = await StorageService.getRefreshToken();
+        if (hadRefresh != null && hadRefresh.length > 0) {
           await StorageService.clearAll();
           Fluttertoast.showToast({
             msg: 'Session expired. Please sign in again.',
             gravity: 'TOP',
           });
         }
-      } catch (e) {
-        debugPrint(`[ApiInterceptor] Refresh exception: ${e}`);
-        await StorageService.clearAll();
-        Fluttertoast.showToast({
-          msg: 'Session expired. Please sign in again.',
-          gravity: 'TOP',
-        });
         throw e;
       } finally {
         isRefreshing = false;

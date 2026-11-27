@@ -227,6 +227,8 @@ function createFields() {
     resendOtpLoading: false,
     /** Bumped after successful resend so OtpVerifySection restarts cooldown/expiry timers. */
     otpResendTimerEpoch: 0,
+    /** Bumped on invalid OTP so digit boxes clear without resetting resend cooldown. */
+    otpInputClearEpoch: 0,
     webViewTransitionActive: false,
     logoutLoading: false,
     /**
@@ -311,6 +313,8 @@ function createFields() {
     continueAutoSubmitKey: null as string | null,
     continueAutoSubmitDepth: 0,
     autoSubmittingContinue: false,
+    /** Flutter BP: allow at most one RPD WebView reopen after payment success. */
+    rpdSuccessReopenDone: false,
     // ---- State that Flutter kept in local dialog routes (modals here are state-driven) ----
     fatcaModalVisible: false,
     ddpiModalVisible: false,
@@ -686,7 +690,7 @@ export function HomePage(props: Props) {
       }
 
       if (hasToken) {
-        // Build query string from redirect params (state, client_token, auto)
+        // Flutter BP: pass Digio/query params as-is (success, tr_id, transaction_id, …).
         const queryString = queryStringOf(queryParams);
 
         await fetchContextAndRecoverIfNeeded(s, queryString);
@@ -782,6 +786,8 @@ export function HomePage(props: Props) {
         // Skip redirect if step completion params present (IPV, RPD, eSign, DigiLocker, etc.)
         // Prevents infinite loop when backend returns redirect despite completed step
         const isDigilockerVerifyReturn = queryParams.verify === 'digilocker';
+        // Flutter BP: completion = success=yes | transaction_id | reversepennydrop | esign | AA
+        // (tr_id alone is NOT a completion key in BP — only if Digio also sent success=yes)
         const hasCompletionParams =
           queryParams.success === 'yes' ||
           queryParams.verifyCompleted === 'true' ||
@@ -789,6 +795,7 @@ export function HomePage(props: Props) {
           'transaction_id' in queryParams ||
           'reversepennydrop' in queryParams ||
           'reverse_pennydrop' in queryParams ||
+          'meon_reverse_pennydrop' in queryParams ||
           'account_aggregator' in queryParams;
         if (mounted() && isDigilockerVerifyReturn) {
           await handleDigilockerVerifyReturn(s);
@@ -798,14 +805,53 @@ export function HomePage(props: Props) {
           if (!mounted()) navigatingAway = true;
         } else if (hasCompletionParams) {
           debugPrint('[HomePage] Step completed (success/transaction_id/esign) - handling redirect');
+          // eslint-disable-next-line no-console
+          console.warn('[RPD-DEBUG] Home completion params → get-context query:', {
+            ...queryParams,
+            hasCompletionParams: true,
+            fieldsRedirect: isMap(s.fieldsWithAuth) ? s.fieldsWithAuth.redirect : null,
+            fieldsUrl: isMap(s.fieldsWithAuth) ? s.fieldsWithAuth.url : null,
+            fieldsMsg: isMap(s.fieldsWithAuth) ? s.fieldsWithAuth.msg : null,
+            position: isMap(s.fieldsWithAuth) ? s.fieldsWithAuth?.context?.position : null,
+          });
 
-          // API often returns the next external URL (CAMS, DigiLocker, etc.) on the
-          // completion-params call itself — open WebView immediately; do not wait for
-          // a second get-context (slow/502) while the return-flow loader spins.
+          // After RPD success: give Meon a moment to settle before reopening a *new* RPD tr_id.
+          if (
+            mounted() &&
+            isRpdSuccessCompletionReturn() &&
+            isMap(s.fieldsWithAuth) &&
+            s.fieldsWithAuth.redirect === true &&
+            isRpdRedirectUrl(toStrOrNull(s.fieldsWithAuth.url) ?? '')
+          ) {
+            debugPrint('[HomePage] RPD success but still RPD redirect — waiting then empty get-context');
+            // eslint-disable-next-line no-console
+            console.warn('[RPD-DEBUG] Still RPD after success — delay + empty get-context before reopen');
+            await delay(2000);
+            if (!mounted()) return;
+            await s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, '');
+            // eslint-disable-next-line no-console
+            console.warn('[RPD-DEBUG] After settle get-context:', {
+              redirect: isMap(s.fieldsWithAuth) ? s.fieldsWithAuth.redirect : null,
+              url: isMap(s.fieldsWithAuth) ? s.fieldsWithAuth.url : null,
+              position: isMap(s.fieldsWithAuth) ? s.fieldsWithAuth?.context?.position : null,
+              fields: isMap(s.fieldsWithAuth)
+                ? (s.fieldsWithAuth?.context?.page?.fields?.length ?? 0)
+                : 0,
+            });
+          }
+
+          // Flutter BP: if get-context still returns external URL (incl. RPD), open WebView now.
           if (mounted() && shouldOpenRedirectImmediately(s.fieldsWithAuth)) {
             debugPrint('[HomePage] External redirect on completion response — opening WebView now');
+            const redirectNow = toStrOrNull(s.fieldsWithAuth?.url) ?? '';
+            // eslint-disable-next-line no-console
+            console.warn('[RPD-DEBUG] Opening redirect WebView:', redirectNow);
             stopReturnFlowTimers();
             await checkAndHandleRedirect(s);
+            // Mark after open attempt — setting before caused checkAndHandleRedirect to skip.
+            if (isRpdRedirectUrl(redirectNow)) {
+              h.rpdSuccessReopenDone = true;
+            }
             if (!mounted()) {
               navigatingAway = true;
               return;
@@ -871,27 +917,47 @@ export function HomePage(props: Props) {
             return;
           }
 
-          // After refreshing context, check for redirects (backend may redirect to next step)
+          // After refreshing context, check for redirects (backend may redirect to next step).
           if (mounted()) {
             await checkAndHandleRedirect(s);
             if (!mounted()) navigatingAway = true;
-            // If no redirect, navigate to refresh the page with updated data.
-            // Also refresh when an RPD redirect was suppressed after payment success
-            // (otherwise Home stays on the stale Bank Verification step forever).
+            // If no redirect, navigate to refresh the page with updated data
             if (mounted()) {
               const resp = s.fieldsWithAuth;
-              const stillRpdAfterSuccess =
+              const stillRpd =
                 isMap(resp) &&
                 resp.redirect === true &&
-                isRpdRedirectUrl(toStrOrNull(resp.url) ?? '') &&
-                isRpdSuccessCompletionReturn();
-              if (stillRpdAfterSuccess) {
-                // Do not goTo(login-capable remount). Keep auth and refresh in place.
-                debugPrint('[HomePage] RPD redirect suppressed after success — refreshing Home UI in place');
-                s.setReturningFromWebView(false);
-                stopReturnFlowTimers();
-                rerender();
-              } else if (!isMap(resp) || resp.redirect !== true) {
+                isRpdRedirectUrl(toStrOrNull(resp.url) ?? '');
+              if (stillRpd && h.rpdSuccessReopenDone) {
+                debugPrint(
+                  '[HomePage] Still on RPD after one reopen — waiting once then refreshing',
+                );
+                await delay(1500);
+                if (!mounted()) return;
+                await s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, '');
+                const again = s.fieldsWithAuth;
+                if (
+                  isMap(again) &&
+                  again.redirect === true &&
+                  !isRpdRedirectUrl(toStrOrNull(again.url) ?? '')
+                ) {
+                  await checkAndHandleRedirect(s);
+                  if (!mounted()) navigatingAway = true;
+                  return;
+                }
+                if (!isMap(again) || again.redirect !== true) {
+                  navigatingAway = true;
+                  goTo(`/${widget.company}/${widget.workflowName}`);
+                  return;
+                }
+                setState(() => {
+                  h.webViewReturnError = friendlyApiErrorMessage(
+                    'Payment is processing. Please try again in a moment.',
+                  );
+                });
+                return;
+              }
+              if (!isMap(resp) || resp.redirect !== true) {
                 debugPrint('[HomePage] Navigating to refresh page after step completion');
                 navigatingAway = true;
                 goTo(`/${widget.company}/${widget.workflowName}`);
@@ -955,8 +1021,12 @@ export function HomePage(props: Props) {
     const redirectUrl = toStrOrNull(response.url) ?? '';
     if (redirectUrl.length === 0) return false;
     if (isInternalWorkflowRedirectUrl(redirectUrl)) return false;
-    // RPD just succeeded — never reopen Bank Verification from the completion response.
-    if (isRpdRedirectUrl(redirectUrl) && isRpdSuccessCompletionReturn()) {
+    // Avoid infinite RPD loop: after one success→RPD reopen, do not reopen again.
+    if (
+      h.rpdSuccessReopenDone &&
+      isRpdSuccessCompletionReturn() &&
+      isRpdRedirectUrl(redirectUrl)
+    ) {
       return false;
     }
     return (
@@ -973,6 +1043,7 @@ export function HomePage(props: Props) {
       'transaction_id' in queryParams ||
       'reversepennydrop' in queryParams ||
       'reverse_pennydrop' in queryParams ||
+      'meon_reverse_pennydrop' in queryParams ||
       store.isReturningFromWebView
     );
   }
@@ -1065,89 +1136,30 @@ export function HomePage(props: Props) {
   }
 
   async function checkAndHandleRedirect(s: AppStore): Promise<void> {
-    let response = s.fieldsWithAuth;
+    const response = s.fieldsWithAuth;
     if (isMap(response)) {
-      let shouldRedirect = response.redirect === true;
-      let redirectUrl = toStrOrNull(response.url);
-      let msg = toStrOrNull(response.msg) ?? '';
+      const shouldRedirect = response.redirect === true;
+      const redirectUrl = toStrOrNull(response.url);
+      const msg = toStrOrNull(response.msg) ?? '';
 
       // Check if already processed
       const alreadyHasVerifyParam = 'verify' in queryParams || 'verifyCompleted' in queryParams;
 
       // User pressed back on Reverse Penny Drop — do not reopen RPD WebView.
+      // Flutter BP: payment success may still reopen RPD once (Digio finishes → Bank).
       if (s.rpdReturn && shouldRedirect && redirectUrl != null && isRpdRedirectUrl(redirectUrl)) {
         debugPrint('[HomePage] Skipping RPD WebView redirect — rpd_return is true');
         return;
       }
-
-      // Payment succeeded — backend sometimes still returns a fresh RPD URL.
-      // Do not reopen RPD; poll get-context until next step / non-RPD redirect arrives.
       if (
+        h.rpdSuccessReopenDone &&
+        isRpdSuccessCompletionReturn() &&
         shouldRedirect &&
         redirectUrl != null &&
-        isRpdRedirectUrl(redirectUrl) &&
-        isRpdSuccessCompletionReturn()
+        isRpdRedirectUrl(redirectUrl)
       ) {
-        debugPrint('[HomePage] Skipping RPD WebView after success — retrying get-context for next step');
-        // Keep return flag so UI stays on loader (not login) during retries.
-        s.setReturningFromWebView(true);
-        for (let attempt = 1; attempt <= 5 && mounted(); attempt++) {
-          await delay(2000);
-          if (!mounted()) return;
-          debugPrint(`[HomePage] RPD success get-context retry ${attempt}/5`);
-          await s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, '');
-          if (s.invalidUserSession) {
-            debugPrint('[HomePage] RPD retry hit invalid session — not clearing to login');
-            setState(() => {
-              h.webViewReturnError = friendlyApiErrorMessage(
-                s.errorWithAuth ?? 'Session error after payment. Please try again.',
-              );
-            });
-            return;
-          }
-          const next = s.fieldsWithAuth;
-          if (!isMap(next)) continue;
-          if (responseIndicatesKycCompleted(next)) {
-            s.setRpdSuccessReturn(false);
-            await navigateToKycCompletedIfNeeded(s);
-            return;
-          }
-          const nextRedirect = next.redirect === true;
-          const nextUrl = toStrOrNull(next.url) ?? '';
-          if (!nextRedirect) {
-            // Next in-app step ready — stay authenticated, refresh UI (no login).
-            s.setRpdSuccessReturn(false);
-            s.setReturningFromWebView(false);
-            stopReturnFlowTimers();
-            if (mounted()) rerender();
-            return;
-          }
-          if (nextUrl.length > 0 && !isRpdRedirectUrl(nextUrl)) {
-            s.setRpdSuccessReturn(false);
-            // Fall through to open the next non-RPD redirect below.
-            break;
-          }
-        }
-        response = s.fieldsWithAuth;
-        if (
-          isMap(response) &&
-          response.redirect === true &&
-          isRpdRedirectUrl(toStrOrNull(response.url) ?? '')
-        ) {
-          debugPrint('[HomePage] RPD still pending on backend after retries — staying on Home');
-          s.setReturningFromWebView(false);
-          stopReturnFlowTimers();
-          if (mounted()) rerender();
-          return;
-        }
-        // Refresh locals so fall-through uses the latest non-RPD redirect.
-        if (!isMap(response)) {
-          s.setReturningFromWebView(false);
-          return;
-        }
-        shouldRedirect = response.redirect === true;
-        redirectUrl = toStrOrNull(response.url);
-        msg = toStrOrNull(response.msg) ?? '';
+        debugPrint('[HomePage] Skipping repeat RPD WebView after one post-success reopen');
+        return;
       }
 
       // DigiLocker just completed — get-context already ran with verify=digilocker + save.
@@ -1328,8 +1340,10 @@ export function HomePage(props: Props) {
     const isRpd =
       pathLower.includes('reverse_pennydrop') ||
       pathLower.includes('reversepennydrop') ||
+      pathLower.includes('meon_reverse_pennydrop') ||
       queryLower.includes('reverse_pennydrop') ||
-      queryLower.includes('reversepennydrop');
+      queryLower.includes('reversepennydrop') ||
+      queryLower.includes('meon_reverse_pennydrop');
 
     if (isRpd && uri.scheme.toLowerCase() === 'http') {
       // Uri.replace(scheme: 'https')
@@ -1348,6 +1362,8 @@ export function HomePage(props: Props) {
 
     stopReturnFlowTimers();
     store.setReturningFromWebView(false);
+    // Fresh WebView open — clear one-shot RPD success flag (Flutter has no sticky suppress).
+    if (store.rpdSuccessReturn) store.setRpdSuccessReturn(false);
 
     // Show a fully opaque white overlay so no home-page UI is visible during
     // the route transition.
@@ -2722,141 +2738,19 @@ export function HomePage(props: Props) {
       const saveFilesAPI = page?.saveFilesAPI === true;
       debugPrint(`[HomePage] _handleSubmit saveFilesAPI flag: ${saveFilesAPI}`);
 
-      // STOCKART web Send OTP = journey cookie + POST /{company}/{workflow}/kyc_post/mobile{step}
-      // then get-user for session access_token (pre–2-OTP-fix path).
-      if (isMobileSend) {
-        const digits = toStr(data.mobile_number).replace(/\D/g, '').slice(-10);
-        const pageStepId =
-          toStrOrNull(page?.id) ??
-          toStrOrNull((ctx as AnyMap | null | undefined)?.page?.id) ??
-          '1';
-        debugPrint(
-          `[HomePage] Mobile Send OTP via web kyc_post mobile=${digits} step=${pageStepId}`,
-        );
-        const startJourney = async (): Promise<string | null> => {
-          const token = await KycAPI.bootstrapJourneyAccessToken(
-            widget.company,
-            widget.workflowName,
-          );
-          // Journey JWT is only for Cookie/kyc_post — do not treat as logged-in session
-          // (that hides login titles when Send OTP fails).
-          if (token != null && token.length > 0) {
-            await StorageService.clearAuthTokens();
-            h.isAuthenticated = false;
-          }
-          return token;
-        };
-
-        let journeyToken = await startJourney();
-        if (journeyToken == null || journeyToken.length === 0) {
-          Fluttertoast.showToast({
-            msg: 'Could not start KYC session. Please try again.',
-            gravity: 'TOP',
-          });
-          if (mounted()) {
-            clearSubmitFreeze();
-            setState(() => {
-              h.submitLoading = false;
-              h.isAuthenticated = false;
-            });
-          }
-          return;
-        }
-        // Put journey token back only for the kyc_post Authorization/Cookie headers.
-        await StorageService.setAccessToken(journeyToken);
-
-        const postMobileKyc = () =>
-          KycAPI.submitMobileKycPostWeb({
-            company: widget.company,
-            workflowName: widget.workflowName,
-            mobileNumber: digits,
-            pageStepId,
-          });
-
-        let kycRes = await postMobileKyc();
-        debugPrint(
-          `[HomePage] web kyc_post status=${kycRes.statusCode} body=${kycRes.body.substring(0, 300)}`,
-        );
-        let kycBody: AnyMap | null = null;
-        try {
-          kycBody = decodeJsonMapOrNull(kycRes.body);
-        } catch (_) {
-          kycBody = null;
-        }
-        const isKycOk = (body: AnyMap | null, status: number) =>
-          status >= 200 &&
-          status < 300 &&
-          (body?.success === true || toStr(body?.message).toLowerCase() === 'working');
-        const isSessionOverlap = (body: AnyMap | null) => {
-          if (body == null) return false;
-          const msg = toStr(body.msg ?? body.message).toLowerCase();
-          return (
-            body.success === false &&
-            (msg.includes('session overlap') ||
-              msg.includes('another tab') ||
-              msg.includes('multiple tab') ||
-              body.redirect === true)
-          );
-        };
-
-        if (!isKycOk(kycBody, kycRes.statusCode) && isSessionOverlap(kycBody)) {
-          debugPrint('[HomePage] Session overlap on kyc_post — clear journey + retry once');
-          await KycAPI.clearJourneySession(widget.company, widget.workflowName);
-          h.isAuthenticated = false;
-          journeyToken = await startJourney();
-          if (journeyToken != null && journeyToken.length > 0) {
-            await StorageService.setAccessToken(journeyToken);
-            kycRes = await postMobileKyc();
-            debugPrint(
-              `[HomePage] web kyc_post retry status=${kycRes.statusCode} body=${kycRes.body.substring(0, 300)}`,
-            );
-            try {
-              kycBody = decodeJsonMapOrNull(kycRes.body);
-            } catch (_) {
-              kycBody = null;
-            }
-          }
-        }
-
-        if (!isKycOk(kycBody, kycRes.statusCode)) {
-          // Stay on login UI — drop journey JWT so title/subtitle stay visible.
-          await StorageService.clearAuthTokens();
-          const overlapMsg =
-            typeof kycBody?.msg === 'string'
-              ? kycBody.msg
-              : errorMessageFromResponse(kycRes.statusCode, kycRes.body);
-          Fluttertoast.showToast({
-            msg: isSessionOverlap(kycBody)
-              ? 'Previous session cleared. Please tap Send OTP again.'
-              : overlapMsg,
-            gravity: 'TOP',
-          });
-          if (mounted()) {
-            clearSubmitFreeze();
-            setState(() => {
-              h.submitLoading = false;
-              h.isAuthenticated = false;
-            });
-          }
-          return;
-        }
-        // kyc_post already sent the ONE SMS. Get a session token WITHOUT calling
-        // get-user(mobile_number) after clearing tokens — that fired a 2nd SMS.
-        debugPrint('[HomePage] Mobile kyc_post OK — session upgrade (no second SMS)');
-        const sessionRes = await sessionAfterMobileSmsKycPost({
-          journeyToken,
-          mobileDigits: digits,
-          store: s,
-        });
-        await handleSubmitResponse(sessionRes, s);
-        return;
-      }
-
+      // Flutter parity (Meon-KYC-BP `_handleSubmit`):
+      // - Mobile Send OTP / login submit → `/api/get-user/...` (NOT web `kyc_post`)
+      // - Later authenticated steps use `/api/kyc-post-v2/...` via the step submit path
       const endpoint = `/api/get-user/${widget.company}/${widget.workflowName}`;
       const fullUrl = `${EnvConfig.baseUrl}${endpoint}`;
       debugPrint(`[HomePage] _handleSubmit hasFile=${hasFile}`);
       debugPrint(`[HomePage] _handleSubmit FULL URL: ${fullUrl}`);
       debugPrint(`[HomePage] _handleSubmit ENDPOINT: ${endpoint}`);
+      if (isMobileSend) {
+        debugPrint(
+          `[HomePage] Mobile Send OTP via get-user (Flutter parity) mobile=${toStr(data.mobile_number)}`,
+        );
+      }
 
       // If saveFilesAPI is true, upload files separately first
       if (hasFile && saveFilesAPI) {
@@ -3126,13 +3020,22 @@ export function HomePage(props: Props) {
         if (isPanKycStep(position, pageLabel)) {
           showPanStepKycPostFeedback(errMsg, {isError: true});
         } else {
-          Fluttertoast.showToast({msg: errMsg, gravity: 'TOP'});
+          Fluttertoast.showToast({
+            msg: errMsg,
+            gravity: 'TOP',
+            backgroundColor: isOtpVerifyStep(position, pathSegment) ? RED_700 : undefined,
+            textColor: isOtpVerifyStep(position, pathSegment) ? '#FFFFFF' : undefined,
+          });
         }
         if (mounted()) {
           clearSubmitFreeze();
-          setState(() => {
-            h.submitLoading = false;
-          });
+          if (isOtpVerifyStep(position, pathSegment)) {
+            clearOtpInputsAfterFailedVerify();
+          } else {
+            setState(() => {
+              h.submitLoading = false;
+            });
+          }
         }
       }
     } catch (_) {
@@ -3160,6 +3063,34 @@ export function HomePage(props: Props) {
     return null;
   }
 
+  function isOtpVerifyStep(position: string, pathSegment: string): boolean {
+    const p = position.toLowerCase();
+    const path = pathSegment.toLowerCase();
+    return (
+      p === 'mobile_otp' ||
+      p.startsWith('mobile_otp') ||
+      p === 'email_otp' ||
+      p.startsWith('email_otp') ||
+      path.startsWith('mobile_otp') ||
+      path.startsWith('email_otp')
+    );
+  }
+
+  /** Clear OTP digits in form + remount boxes after failed verify. */
+  function clearOtpInputsAfterFailedVerify(): void {
+    const data = {...formNotifier.formData};
+    for (const key of Object.keys(data)) {
+      const k = key.toLowerCase();
+      if (k.includes('otp') && !k.includes('expiry')) {
+        formNotifier.handleChange(key, '');
+      }
+    }
+    setState(() => {
+      h.otpInputClearEpoch++;
+      h.submitLoading = false;
+    });
+  }
+
   function resolveSubmitErrorMessage(opts: {
     position: string;
     pageLabel: string;
@@ -3171,6 +3102,21 @@ export function HomePage(props: Props) {
     const errMsg = kycPostV2UserMessage(opts.body) ?? errorMessageFromResponse(opts.statusCode, opts.bodyStr);
     if (KD.isDetailspanKycStep(opts.position, opts.pageLabel) || opts.pathSegment.toLowerCase().startsWith('detailspan')) {
       return KD.detailspanPanDuplicateFriendlyMessage(kycPostV2UserMessage(opts.body)) ?? errMsg;
+    }
+    if (isOtpVerifyStep(opts.position, opts.pathSegment)) {
+      const raw = kycPostV2UserMessage(opts.body) ?? errMsg;
+      const friendly = friendlyApiErrorMessage(raw, {statusCode: opts.statusCode});
+      const lower = `${raw} ${friendly}`.toLowerCase();
+      if (
+        lower.includes('otp') ||
+        lower.includes('something went wrong') ||
+        lower.includes("couldn't load this step")
+      ) {
+        return friendly.includes('OTP') || friendly.toLowerCase().includes('otp')
+          ? friendly
+          : 'Invalid OTP. Please try again.';
+      }
+      return 'Invalid OTP. Please try again.';
     }
     return errMsg;
   }
@@ -3704,6 +3650,8 @@ export function HomePage(props: Props) {
       beginSubmitTransition(s);
       h.submitLoading = true;
     });
+    let currentPosition = '';
+    let lowerPath = '';
     try {
       const withAuth = isMap(s.fieldsWithAuth) ? s.fieldsWithAuth : null;
       const ctx = isMap(withAuth?.context) ? withAuth!.context : null;
@@ -3719,8 +3667,8 @@ export function HomePage(props: Props) {
         return;
       }
 
-      const currentPosition = (toStrOrNull(ctx?.position)?.toLowerCase() ?? '').trim();
-      const lowerPath = pathSegment.toLowerCase();
+      currentPosition = (toStrOrNull(ctx?.position)?.toLowerCase() ?? '').trim();
+      lowerPath = pathSegment.toLowerCase();
 
       const data = await prepareFormData(skipValidation);
       delete data.save;
@@ -4054,23 +4002,45 @@ export function HomePage(props: Props) {
         });
         if (isPanStep) {
           showPanStepKycPostFeedback(errMsg, {isError: true});
+        } else if (isOtpVerifyStep(currentPosition, lowerPath)) {
+          Fluttertoast.showToast({
+            msg: errMsg,
+            gravity: 'TOP',
+            backgroundColor: RED_700,
+            textColor: '#FFFFFF',
+          });
         } else {
           Fluttertoast.showToast({msg: errMsg, gravity: 'TOP'});
         }
         if (mounted()) {
           clearSubmitFreeze();
+          if (isOtpVerifyStep(currentPosition, lowerPath)) {
+            debugPrint(`[HomePage] OTP verify failed — clearing inputs: ${errMsg}`);
+            clearOtpInputsAfterFailedVerify();
+          } else {
+            setState(() => {
+              h.submitLoading = false;
+            });
+          }
+        }
+      }
+    } catch (e) {
+      const otpFail = isOtpVerifyStep(currentPosition, lowerPath);
+      Fluttertoast.showToast({
+        msg: otpFail ? 'Invalid OTP. Please try again.' : 'Something went wrong. Please try again.',
+        gravity: 'TOP',
+        backgroundColor: otpFail ? RED_700 : undefined,
+        textColor: otpFail ? '#FFFFFF' : undefined,
+      });
+      if (mounted()) {
+        clearSubmitFreeze();
+        if (otpFail) {
+          clearOtpInputsAfterFailedVerify();
+        } else {
           setState(() => {
             h.submitLoading = false;
           });
         }
-      }
-    } catch (e) {
-      Fluttertoast.showToast({msg: 'Something went wrong. Please try again.', gravity: 'TOP'});
-      if (mounted()) {
-        clearSubmitFreeze();
-        setState(() => {
-          h.submitLoading = false;
-        });
       }
     }
   }
@@ -4871,6 +4841,8 @@ export function HomePage(props: Props) {
       onRetry: () => {
         setState(() => {
           h.returnFlowMessage = 'Loading your next step...';
+          h.webViewReturnError = null;
+          h.rpdSuccessReopenDone = false;
         });
         void loadWorkflow();
       },
@@ -7301,6 +7273,10 @@ export function HomePage(props: Props) {
   /**
    * After kyc_post has already sent SMS: obtain access_token without a 2nd SMS.
    * Never clear the journey token then call get-user(mobile) — that restarts OTP.
+   *
+   * Important: journey JWT is NOT a logged-in user. `get-context` with it returns
+   * 404 `{error:"User not found"}`, which used to set errorWithAuth → full-screen
+   * "Something went wrong" before OTP UI. Session upgrade is get-user {} only.
    */
   async function sessionAfterMobileSmsKycPost(opts: {
     journeyToken: string;
@@ -7309,27 +7285,10 @@ export function HomePage(props: Props) {
   }): Promise<HttpResponse> {
     const {journeyToken, mobileDigits, store: s} = opts;
     await StorageService.setAccessToken(journeyToken);
+    // Drop any stale get-context error from an earlier probe / previous session.
+    s.clearAuthError();
 
-    // 1) get-context with journey (web-style — no SMS).
-    await s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, '', {silent: true});
-    if (isMap(s.fieldsWithAuth) && s.errorWithAuth == null) {
-      const pos = (toStrOrNull(s.fieldsWithAuth.context?.position) ?? '').toLowerCase();
-      debugPrint(`[HomePage] post-kyc_post get-context position=${pos || '(none)'}`);
-      if (pos.length > 0) {
-        return {
-          statusCode: 200,
-          body: JSON.stringify({
-            success: true,
-            msg: 'OTP sent',
-            access_token: journeyToken,
-            refresh_token: journeyToken,
-          }),
-          headers: {},
-        };
-      }
-    }
-
-    // 2) get-user with empty body — session upgrade only (no mobile OTP trigger).
+    // 1) get-user with empty body — session upgrade only (no mobile OTP trigger).
     debugPrint('[HomePage] post-kyc_post get-user {} (session only)');
     const headers = {'Content-Type': 'application/json'};
     let res = await KycAPI.submitKyc(widget.company, widget.workflowName, {}, headers);
@@ -7348,11 +7307,12 @@ export function HomePage(props: Props) {
       return res;
     }
 
-    // 3) Last resort: get-user(mobile) but KEEP journey token (still better than clear+fresh).
+    // 2) Last resort: get-user(mobile) but KEEP journey token (still better than clear+fresh).
     debugPrint(
       `[HomePage] post-kyc_post get-user {} failed (${res.statusCode}) — get-user(mobile) with journey kept`,
     );
     await StorageService.setAccessToken(journeyToken);
+    s.clearAuthError();
     return KycAPI.submitKyc(
       widget.company,
       widget.workflowName,
@@ -7409,7 +7369,7 @@ export function HomePage(props: Props) {
       status >= 200 &&
       status < 300 &&
       (body?.success === true || toStr(body?.message).toLowerCase() === 'working');
-    const isSessionOverlap = (body: AnyMap | null) => {
+    const isStaleJourneySession = (body: AnyMap | null) => {
       if (body == null) return false;
       const msg = toStr(body.msg ?? body.message).toLowerCase();
       return (
@@ -7417,12 +7377,15 @@ export function HomePage(props: Props) {
         (msg.includes('session overlap') ||
           msg.includes('another tab') ||
           msg.includes('multiple tab') ||
+          msg.includes('session expired') ||
+          msg.includes('log in again') ||
+          msg.includes('login again') ||
           body.redirect === true)
       );
     };
 
-    if (!isKycOk(kycBody, kycRes.statusCode) && isSessionOverlap(kycBody)) {
-      debugPrint('[HomePage] Session overlap on resend kyc_post — clear + retry once');
+    if (!isKycOk(kycBody, kycRes.statusCode) && isStaleJourneySession(kycBody)) {
+      debugPrint('[HomePage] Stale journey session on resend kyc_post — clear + retry once');
       h.isAuthenticated = false;
       journeyToken = await startJourney();
       if (journeyToken != null && journeyToken.length > 0) {
@@ -7693,7 +7656,7 @@ export function HomePage(props: Props) {
     return (
       <View style={{alignItems: 'stretch'}}>
         <OtpVerifySection
-          key={`otp-${position}-${otpLength}-${h.otpResendTimerEpoch}`}
+          key={`otp-${position}-${otpLength}-${h.otpResendTimerEpoch}-${h.otpInputClearEpoch}`}
           sentToText={sentToText}
           otpFieldLabel={otpFieldLabel}
           otpFieldHint={`${otpLength}-digit ${otpFieldHint}`}
@@ -7904,7 +7867,9 @@ export function HomePage(props: Props) {
 
     // Show error if get-context API failed (502, server HTML, technical tokens, etc.)
     // PDF encrypted/closed: keep upload step visible (previous context still valid).
-    if (s.errorWithAuth != null) {
+    // Skip while Send OTP / resend is in flight — a transient probe must not flash
+    // the full-screen "Something went wrong" over the mobile form.
+    if (s.errorWithAuth != null && !h.submitLoading && !h.resendOtpLoading) {
       if (s.hasPdfDocumentEncryptedContextError && isMap(s.fieldsWithAuth)) {
         postFrame.push(() => {
           if (!mounted()) return;

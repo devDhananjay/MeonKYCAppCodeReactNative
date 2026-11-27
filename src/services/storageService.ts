@@ -35,6 +35,8 @@ const SECURE_WRITE_TIMEOUT_MS = 2500;
 
 let memoryAccessToken: string | null = null;
 let memoryRefreshToken: string | null = null;
+/** Flask `session_id` cookie from journey bootstrap (not inside the JWT). */
+let memoryJourneySessionId: string | null = null;
 
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -101,6 +103,7 @@ async function secureDeleteAll(): Promise<void> {
 function clearMemoryTokens(): void {
   memoryAccessToken = null;
   memoryRefreshToken = null;
+  memoryJourneySessionId = null;
 }
 
 // Process-lifetime SSO switch:
@@ -154,6 +157,18 @@ export const StorageService = {
   async setRefreshToken(token: string): Promise<void> {
     memoryRefreshToken = token.length > 0 ? token : null;
     await secureWrite(KEY_REFRESH_TOKEN, token);
+  },
+
+  /** Sync read of Flask journey `session_id` cookie (set during bootstrap). */
+  getJourneySessionId(): string | null {
+    return memoryJourneySessionId != null && memoryJourneySessionId.length > 0
+      ? memoryJourneySessionId
+      : null;
+  },
+
+  setJourneySessionId(sessionId: string | null): void {
+    memoryJourneySessionId =
+      sessionId != null && sessionId.length > 0 ? sessionId : null;
   },
 
   setAuthSuccess(value: string): Promise<void> {

@@ -59,6 +59,31 @@ export function journeyTokenFromSetCookie(setCookieHeader: string | null | undef
   }
 }
 
+/**
+ * Pull Flask `session_id` from Set-Cookie (separate from the JWT).
+ * Web KYC requires this cookie on kyc_post; without it the API returns
+ * "Looks like your session expired".
+ */
+export function sessionIdFromSetCookie(setCookieHeader: string | null | undefined): string | null {
+  if (setCookieHeader == null || setCookieHeader.length === 0) return null;
+  const m = setCookieHeader.match(/(?:^|[,\n\r])\s*session_id=([^;\s]+)/i);
+  if (m == null || m[1] == null || m[1].length === 0) {
+    // Fallback when header is a single cookie line / joined without leading boundary.
+    const m2 = setCookieHeader.match(/session_id=([^;\s]+)/i);
+    if (m2 == null || m2[1] == null || m2[1].length === 0) return null;
+    try {
+      return decodeURIComponent(m2[1]);
+    } catch (_) {
+      return m2[1];
+    }
+  }
+  try {
+    return decodeURIComponent(m[1]);
+  } catch (_) {
+    return m[1];
+  }
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => void): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {

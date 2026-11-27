@@ -3,14 +3,14 @@
  * Port of lib/config/env_config.dart
  */
 export const EnvConfig = {
-  // Infinn KYC host (browser: https://kyc.infinn.in/hkkr/inapp_kyc)
-  apiUrlLocal: 'https://kyc.infinn.in',
-  apiUrl: 'https://kyc.infinn.in',
+  // Must match web KYC host (browser: https://live.meon.co.in/STOCKART/individual_uat)
+  apiUrlLocal: 'https://live.meon.co.in',
+  apiUrl: 'https://live.meon.co.in',
   ssoSecretKey: '',
 
   /** Default company and workflow (static for now) */
-  companyName: 'hkkr',
-  workflowName: 'inapp_kyc',
+  companyName: 'STOCKART',
+  workflowName: 'individual_uat',
 
   /**
    * Meon PAN export-data (panapi.meon.co.in) — used when PAN/DOB are not

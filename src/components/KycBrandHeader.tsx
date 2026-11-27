@@ -9,7 +9,7 @@ interface KycBrandHeaderProps {
 }
 
 /**
- * Brand header: white bar + Infinn logo left.
+ * Brand header: white bar + 1FCTrade logo left.
  */
 export function KycBrandHeader({trailing}: KycBrandHeaderProps) {
   const insets = useSafeAreaInsets();
@@ -33,7 +33,7 @@ export function KycBrandHeader({trailing}: KycBrandHeaderProps) {
         }}>
         <Image
           source={AppAssets.brandLogo}
-          style={{height: 40, width: 160}}
+          style={{height: 52, width: 154}}
           resizeMode="contain"
           accessibilityLabel={KycTheme.brandName}
         />

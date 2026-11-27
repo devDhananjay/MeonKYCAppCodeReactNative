@@ -35,6 +35,7 @@ import {
 } from '@dr.pogodin/react-native-fs';
 import {PERMISSIONS, RESULTS, requestMultiple} from 'react-native-permissions';
 import {KycAPI} from '../api/kycApi';
+import {EnvConfig} from '../config/env';
 import {Loader} from '../components/Loader';
 import {ElevatedButton} from '../components/MaterialButtons';
 import {MaterialIcon} from '../components/MaterialIcon';
@@ -154,6 +155,8 @@ function createFields(url: string, opts: {title?: string} = {}) {
     reversePennyPollAttempts: 0,
     esignScrollAdjusted: false,
     rpdSuccessHandled: false,
+    /** True while WebView is loading Meon ?reversepennydrop= return URL. */
+    rpdMeonReturnLoading: false,
     rpdBackLoading: false,
     rpdSigningCompletedReloadTriggered: false,
     rpdSigningSessionFlagReset: false,
@@ -378,8 +381,10 @@ export function WebViewPage(props: Props) {
       (isOurKycHost(host) || host.includes('digio.in')) &&
       (path.includes('reverse_pennydrop') ||
         path.includes('reversepennydrop') ||
+        path.includes('meon_reverse_pennydrop') ||
         query.includes('reverse_pennydrop') ||
-        query.includes('reversepennydrop'))
+        query.includes('reversepennydrop') ||
+        query.includes('meon_reverse_pennydrop'))
     );
   }
 
@@ -592,14 +597,28 @@ export function WebViewPage(props: Props) {
   /**
    * IPV/Face return to our workflow URL (`?success=yes` and/or `state=`),
    * OR Face Finder / IPV host itself reporting `success=yes`.
+   *
+   * Must NOT match Reverse Penny Drop Meon returns
+   * (`?reversepennydrop=yes&tr_id=...&transaction_id=...`) — those need the
+   * full query passed to get-context via the RPD completion path.
    */
   function isIpvOrFaceSuccessReturnUrl(url: string): boolean {
     const uri = uriTryParse(url);
     if (uri == null) return false;
     const host = uri.host.toLowerCase();
     const path = uri.path.toLowerCase();
-    const hasSuccess = uri.queryParameters.success?.toLowerCase() === 'yes';
-    const hasState = 'state' in uri.queryParameters;
+    const q = uri.queryParameters;
+    const qKeys = Object.keys(q).map(k => k.toLowerCase());
+    // RPD Meon return looks like workflow+success=yes — do not treat as IPV.
+    if (
+      qKeys.includes('reversepennydrop') ||
+      qKeys.includes('reverse_pennydrop') ||
+      isReversePennyDropUrl(url)
+    ) {
+      return false;
+    }
+    const hasSuccess = q.success?.toLowerCase() === 'yes';
+    const hasState = 'state' in q;
     if (!hasSuccess && !hasState) return false;
 
     // face-finder.meon.co.in/?hash=...&success=yes — close immediately.
@@ -1436,14 +1455,229 @@ export function WebViewPage(props: Props) {
   }
 
   /**
+   * Digio/Meon RPD return keys seen in the wild:
+   * - `reversepennydrop` / `reverse_pennydrop` (Meon KYC query)
+   * - `meon_reverse_pennydrop` (Digio/gateway callback key after UPI payment)
+   */
+  function isRpdReturnParamKey(key: string): boolean {
+    const k = key.toLowerCase();
+    return (
+      k === 'reversepennydrop' ||
+      k === 'reverse_pennydrop' ||
+      k === 'meon_reverse_pennydrop'
+    );
+  }
+
+  /** Meon/Digio backend return URL after Digio payment — must include an RPD return key. */
+  function hasReversePennydropReturnKey(params: Record<string, string>): boolean {
+    return Object.keys(params).some(isRpdReturnParamKey);
+  }
+
+  /** Normalize Digio `meon_reverse_pennydrop` onto Meon `reversepennydrop` for get-context. */
+  function normalizeRpdReturnParams(params: Record<string, string>): Record<string, string> {
+    const out: Record<string, string> = {...params};
+    let meonKey: string | undefined;
+    for (const [k, v] of Object.entries(params)) {
+      if (k.toLowerCase() === 'meon_reverse_pennydrop' && v.length > 0) {
+        meonKey = v;
+        break;
+      }
+    }
+    if (meonKey != null && meonKey.length > 0) {
+      // Digio sometimes puts the full Meon return URL in this key's value.
+      if (meonKey.startsWith('http://') || meonKey.startsWith('https://')) {
+        const embedded = uriTryParse(meonKey);
+        if (embedded != null) {
+          Object.assign(out, embedded.queryParameters);
+        }
+      } else if (!out.reversepennydrop && !out.reverse_pennydrop) {
+        out.reversepennydrop =
+          meonKey === '1' || meonKey.toLowerCase() === 'true' ? 'yes' : meonKey;
+      }
+    }
+    if (!out.reversepennydrop && !out.reverse_pennydrop) {
+      out.reversepennydrop = 'yes';
+    }
+    return out;
+  }
+
+  /** Digio/Meon sometimes put the return link in a param value. */
+  function extractEmbeddedReversePennydropUrl(params: Record<string, string>): string | null {
+    const candidates = [
+      params.meon_reverse_pennydrop,
+      params.redirect_url,
+      params.return_url,
+      params.redirect,
+      params.callback_url,
+      params.next,
+      params.url,
+      params.redirectUrl,
+      params.returnUrl,
+    ];
+    for (const raw of candidates) {
+      const v = (raw ?? '').trim();
+      if (!v.startsWith('http://') && !v.startsWith('https://')) continue;
+      const lower = v.toLowerCase();
+      if (
+        lower.includes('meon_reverse_pennydrop') ||
+        lower.includes('reversepennydrop') ||
+        lower.includes('reverse_pennydrop')
+      ) {
+        return v;
+      }
+    }
+    return null;
+  }
+
+  /** Build Meon KYC return URL with reversepennydrop (backend expects this key). */
+  function buildMeonReversePennydropReturnUrl(fromParams: Record<string, string>): string {
+    const q: Record<string, string> = normalizeRpdReturnParams({
+      ...f.completionParams,
+      ...fromParams,
+    });
+    q.success = q.success || 'yes';
+    q.reversepennydrop = q.reversepennydrop || q.reverse_pennydrop || 'yes';
+    const tx = q.transaction_id || q.tr_id;
+    if (tx) {
+      q.tr_id = q.tr_id || tx;
+      q.transaction_id = q.transaction_id || tx;
+    }
+    const state = fromParams.state ?? f.preservedState;
+    const clientToken = fromParams.client_token ?? f.preservedClientToken;
+    const auto = fromParams.auto ?? f.preservedAuto;
+    if (state) q.state = state;
+    if (clientToken) q.client_token = clientToken;
+    if (auto) q.auto = auto;
+    return `${EnvConfig.baseUrl}/${props.company}/${props.workflowName}${buildQuery(q)}`;
+  }
+
+  /**
+   * Load Meon `?reversepennydrop=...` URL inside WebView (user-visible redirect).
+   * After that page loads, we close and hand params to Home/get-context.
+   */
+  function redirectWebViewToReversePennydropUrl(targetUrl: string, fromParams: Record<string, string>): void {
+    if (f.redirectHandled || f.rpdSuccessHandled || f.rpdMeonReturnLoading) return;
+    Object.assign(f.completionParams, fromParams);
+    f.completionParams.success = f.completionParams.success || 'yes';
+    f.completionParams.reversepennydrop =
+      f.completionParams.reversepennydrop ||
+      f.completionParams.reverse_pennydrop ||
+      'yes';
+    f.rpdMeonReturnLoading = true;
+    if (f.reversePennyPollTimer != null) {
+      clearInterval(f.reversePennyPollTimer);
+      f.reversePennyPollTimer = null;
+    }
+    // eslint-disable-next-line no-console
+    console.warn('[RPD-DEBUG] Redirecting WebView to reversepennydrop URL:', targetUrl);
+    debugPrint(`[WebView] Loading Meon reversepennydrop return in WebView: ${targetUrl}`);
+    showTransitionLoader('Redirecting…');
+    f.loadTarget = targetUrl;
+    f.webKey++;
+    f.currentUrl = targetUrl;
+    rerender();
+  }
+
+  /**
+   * Final RPD step: Meon return URL with `reversepennydrop` finished loading.
+   * Pass those params to Home → get-context so next step (Bank) can load.
+   */
+  function finishRpdMeonReturn(fromParams: Record<string, string>, sourceUrl: string): void {
+    if (f.redirectHandled || f.rpdSuccessHandled) return;
+    f.rpdSuccessHandled = true;
+    f.rpdMeonReturnLoading = false;
+    if (f.reversePennyPollTimer != null) {
+      clearInterval(f.reversePennyPollTimer);
+      f.reversePennyPollTimer = null;
+    }
+    Object.assign(f.completionParams, fromParams);
+    if (!('success' in f.completionParams) || f.completionParams.success.length === 0) {
+      f.completionParams.success = 'yes';
+    }
+    if (!f.completionParams.reversepennydrop && !f.completionParams.reverse_pennydrop) {
+      f.completionParams.reversepennydrop = fromParams.reversepennydrop ?? fromParams.reverse_pennydrop ?? 'yes';
+    }
+    try {
+      store.setRpdSuccessReturn(true);
+    } catch (_) {}
+    // eslint-disable-next-line no-console
+    console.warn('[RPD-DEBUG] reversepennydrop page loaded — going Home:', sourceUrl, {
+      ...f.completionParams,
+    });
+    debugPrint(`[WebView] RPD Meon return (reversepennydrop) — going Home: ${toStr(f.completionParams)}`);
+    showTransitionLoader('Preparing next step...');
+    void handleRedirectComplete({
+      state: fromParams.state ?? f.preservedState,
+      clientToken: fromParams.client_token ?? f.preservedClientToken,
+      auto: fromParams.auto ?? f.preservedAuto,
+      verifyCompleted: false,
+    });
+  }
+
+  /**
+   * @param phase `nav` = shouldOverride/loadStart (may redirect / allow load)
+   *              `loaded` = page finished — then close to Home
+   * @returns true if caller should CANCEL current navigation (we remount elsewhere)
+   */
+  function maybeCompleteRpdFromUrl(url: string, phase: 'nav' | 'loaded' = 'nav'): boolean {
+    if (f.redirectHandled || f.rpdSuccessHandled) return false;
+    const uri = uriTryParse(url);
+    if (uri == null || Object.keys(uri.queryParameters).length === 0) return false;
+
+    const rawParams = uri.queryParameters;
+    const params = normalizeRpdReturnParams(rawParams);
+    const pathLower = uri.path.toLowerCase();
+    const hasMeonRpdPath = pathLower.includes('meon_reverse_pennydrop');
+
+    // 1) Meon/Digio return with reversepennydrop / meon_reverse_pennydrop — finish after load.
+    if (hasReversePennydropReturnKey(rawParams) || hasMeonRpdPath) {
+      Object.assign(f.completionParams, params);
+      f.rpdMeonReturnLoading = true;
+      if (phase === 'loaded') {
+        finishRpdMeonReturn(params, url);
+        return true;
+      }
+      // eslint-disable-next-line no-console
+      console.warn('[RPD-DEBUG] Allowing reversepennydrop/meon_reverse_pennydrop URL in WebView:', url);
+      debugPrint(`[WebView] RPD return URL — keep loading in WebView: ${url}`);
+      return false; // allow navigation
+    }
+
+    // 2) Digio intermediate success — force WebView onto Meon reversepennydrop URL.
+    if (isReversePennyDropUrl(url) && !f.rpdMeonReturnLoading && phase === 'nav') {
+      const digioSuccess =
+        (params.success ?? '').toLowerCase() === 'yes' ||
+        'transaction_id' in params ||
+        'meon_reverse_pennydrop' in rawParams;
+      if (digioSuccess) {
+        captureCompletionParamsIfApplicable(url);
+        const embedded = extractEmbeddedReversePennydropUrl(rawParams);
+        const target = embedded ?? buildMeonReversePennydropReturnUrl(params);
+        // eslint-disable-next-line no-console
+        console.warn(
+          '[RPD-DEBUG] Digio success — redirecting WebView to reversepennydrop URL',
+          target,
+          params,
+        );
+        redirectWebViewToReversePennydropUrl(target, params);
+        return true; // cancel Digio URL; we remount Meon return
+      }
+    }
+    return false;
+  }
+
+  /**
    * Captures query params from completion/success URLs (e.g. RPD: ?success=yes&transaction_id=..., eSign: ?esign=yes)
    * so they can be passed to get-context API. Works for any segment with different params.
+   * Flutter BP: on our domain, non-workflow paths capture all params; workflow path needs a completion key.
    */
   function captureCompletionParamsIfApplicable(url: string): void {
     const uri = uriTryParse(url);
     if (uri == null || Object.keys(uri.queryParameters).length === 0) return;
 
     const host = uri.host.toLowerCase();
+    const path = uri.path.toLowerCase();
+    const isWorkflowPath = path.includes(`/${props.company}/${props.workflowName}`.toLowerCase());
     const isOurDomain =
       isOurKycHost(host) &&
       !host.includes('api.') &&
@@ -1455,8 +1689,11 @@ export function WebViewPage(props: Props) {
       'esign',
       'success',
       'transaction_id',
+      'tr_id',
       'verifycompleted',
       'reversepennydrop',
+      'reverse_pennydrop',
+      'meon_reverse_pennydrop',
       'account_aggregator',
       'ecres',
       'resdate',
@@ -1466,9 +1703,8 @@ export function WebViewPage(props: Props) {
       completionParamKeys.includes(key.toLowerCase()),
     );
 
-    // Only capture when a known completion signal is present (e.g. success=yes).
-    // Intermediate hosts like rpd.meon.co.in?tr_id=... must NOT pollute completionParams.
-    if (isOurDomain && hasCompletionParams) {
+    // Flutter parity: our domain + (!workflowPath || hasCompletionParams)
+    if (isOurDomain && (!isWorkflowPath || hasCompletionParams)) {
       for (const [key, value] of Object.entries(uri.queryParameters)) {
         const keyLower = key.toLowerCase();
         // Never override routing params (state, client_token, auto) from intermediate domains
@@ -1674,14 +1910,16 @@ export function WebViewPage(props: Props) {
     if (verifyCompleted) {
       const queryParams: Record<string, string> = {};
       if (state != null) queryParams.state = state;
-      queryParams.success = 'yes';
+      // Keep every captured completion param (tr_id, transaction_id, etc.) — not only success.
+      Object.assign(queryParams, f.completionParams);
+      queryParams.success = queryParams.success || 'yes';
       // DigiLocker started on a ?verify= page still needs save:true via verify=digilocker.
       appendDigilockerVerifyIfNeeded(queryParams);
 
       const queryString = buildQuery(queryParams);
 
       debugPrint(
-        `[WebView] IPV success - calling get-context API directly: /api/get-context/${props.company}/${props.workflowName}${queryString}`,
+        `[WebView] IPV/completion get-context: /api/get-context/${props.company}/${props.workflowName}${queryString}`,
       );
 
       try {
@@ -1751,6 +1989,16 @@ export function WebViewPage(props: Props) {
     if (f.redirectHandled || f.ipvSuccessHandoff || !f.mounted) return;
     const uri = uriTryParse(url);
     if (uri == null) return;
+    // Safety: RPD Meon returns must keep full query (tr_id/transaction_id/reversepennydrop).
+    if (
+      hasReversePennydropReturnKey(uri.queryParameters) ||
+      uri.path.toLowerCase().includes('meon_reverse_pennydrop') ||
+      isReversePennyDropUrl(url)
+    ) {
+      captureCompletionParamsIfApplicable(url);
+      finishRpdMeonReturn(normalizeRpdReturnParams(uri.queryParameters), url);
+      return;
+    }
     f.ipvSuccessHandoff = true;
     cancelLoadTimers({resetLoadingMessage: false});
     f.isLoading = true;
@@ -1760,6 +2008,7 @@ export function WebViewPage(props: Props) {
     try {
       ctrl.stopLoading();
     } catch (_) {}
+    captureCompletionParamsIfApplicable(url);
     debugPrint('[WebView] IPV success redirect detected - closing WebView immediately');
     await handleRedirectComplete({
       state: uri.queryParameters.state ?? f.preservedState,
@@ -1867,6 +2116,15 @@ export function WebViewPage(props: Props) {
         });
       }
     } else if (isCleanWorkflowUrl && !initialWasVerifyPage) {
+      // RPD Meon return: keep reversepennydrop URL visible briefly so SPA can process, then Home.
+      if (hasReversePennydropReturnKey(uri.queryParameters) || f.rpdMeonReturnLoading) {
+        debugPrint('[WebView] reversepennydrop workflow URL loaded — settling then Home');
+        showTransitionLoader('Confirming payment...');
+        await delay(1500);
+        if (!f.mounted || f.redirectHandled) return;
+        maybeCompleteRpdFromUrl(url, 'loaded');
+        return;
+      }
       // Face Finder often lands on /COMPANY/workflow with no query after success=yes on face-finder.
       const asIpvSuccess = initialWasIpvOrFace && completionSuccess;
       debugPrint(
@@ -2100,39 +2358,16 @@ export function WebViewPage(props: Props) {
       return false;
     }
 
+    // RPD before IPV: Meon `?reversepennydrop=...&success=yes` looks like IPV return
+    // but must keep full query (tr_id/transaction_id) for get-context.
+    if (!f.redirectHandled && !f.rpdSuccessHandled && maybeCompleteRpdFromUrl(url, 'nav')) {
+      return false;
+    }
+
     // IPV/Face success return — never load ekyc website; API only.
     if (!f.redirectHandled && !f.ipvSuccessHandoff && isIpvOrFaceSuccessReturnUrl(url)) {
       void beginIpvSuccessReturn(url);
       return false;
-    }
-
-    // Reverse Penny Drop: if completion params appear in URL, close WebView immediately (no timer needed)
-    if (isReversePennyDropUrl(url) && !f.redirectHandled && !f.rpdSuccessHandled) {
-      const uri = uriTryParse(url);
-      if (uri != null && Object.keys(uri.queryParameters).length > 0) {
-        const completionParamKeys = ['success', 'transaction_id', 'reversepennydrop', 'esign'];
-        const hasCompletionParams = Object.keys(uri.queryParameters).some(key =>
-          completionParamKeys.includes(key.toLowerCase()),
-        );
-        if (hasCompletionParams) {
-          debugPrint('[WebView] RPD completion params detected in URL - closing WebView');
-          f.rpdSuccessHandled = true;
-          Object.assign(f.completionParams, uri.queryParameters);
-          if (!('success' in f.completionParams)) {
-            f.completionParams.success = 'yes';
-          }
-          try {
-            store.setRpdSuccessReturn(true);
-          } catch (_) {}
-          void handleRedirectComplete({
-            state: uri.queryParameters.state ?? f.preservedState,
-            clientToken: uri.queryParameters.client_token ?? f.preservedClientToken,
-            auto: uri.queryParameters.auto ?? f.preservedAuto,
-            verifyCompleted: false,
-          });
-          return false;
-        }
-      }
     }
 
     return true;
@@ -2156,34 +2391,17 @@ export function WebViewPage(props: Props) {
         f.hasError = false;
         markDigilockerIfNeeded(urlStr);
         captureCompletionParamsIfApplicable(urlStr);
-        const uri = uriTryParse(urlStr);
-        if (uri != null && Object.keys(uri.queryParameters).length > 0) {
-          const completionParamKeys = ['success', 'transaction_id', 'reversepennydrop', 'esign'];
-          const hasCompletionParams = Object.keys(uri.queryParameters).some(key =>
-            completionParamKeys.includes(key.toLowerCase()),
-          );
-          if (hasCompletionParams) {
-            debugPrint('[WebView] RPD completion params on soft nav — closing WebView');
-            f.rpdSuccessHandled = true;
-            Object.assign(f.completionParams, uri.queryParameters);
-            if (!('success' in f.completionParams)) {
-              f.completionParams.success = 'yes';
-            }
-            try {
-              store.setRpdSuccessReturn(true);
-            } catch (_) {}
-            void handleRedirectComplete({
-              state: uri.queryParameters.state ?? f.preservedState,
-              clientToken: uri.queryParameters.client_token ?? f.preservedClientToken,
-              auto: uri.queryParameters.auto ?? f.preservedAuto,
-              verifyCompleted: false,
-            });
-            return;
-          }
+        if (maybeCompleteRpdFromUrl(urlStr, 'nav')) {
+          return;
         }
         debugPrint(`[WebView] RPD soft nav (keep visible): ${urlStr}`);
         rerender();
         return;
+      }
+
+      // Meon return may land on live.meon.co.in/...?reversepennydrop=... (not rpd host).
+      if (f.initialPageLoaded && !f.rpdSuccessHandled) {
+        maybeCompleteRpdFromUrl(urlStr, 'nav');
       }
 
       // Face Finder / IPV SPA: same soft-nav issue after first paint (and after camera permission reload).
@@ -2505,32 +2723,9 @@ export function WebViewPage(props: Props) {
       await injectRpdTimerOverride(ctrl);
     }
 
-    // Reverse Penny Drop: check if completion params appeared in URL (params = completion indicator)
-    if (isReversePennyDropUrl(urlStr) && !f.redirectHandled && !f.rpdSuccessHandled) {
-      const uri = uriTryParse(urlStr);
-      if (uri != null && Object.keys(uri.queryParameters).length > 0) {
-        const completionParamKeys = ['success', 'transaction_id', 'reversepennydrop', 'esign'];
-        const hasCompletionParams = Object.keys(uri.queryParameters).some(key =>
-          completionParamKeys.includes(key.toLowerCase()),
-        );
-        if (hasCompletionParams) {
-          debugPrint('[WebView] RPD completion params detected in URL onLoadStop - closing WebView');
-          f.rpdSuccessHandled = true;
-          Object.assign(f.completionParams, uri.queryParameters);
-          if (!('success' in f.completionParams)) {
-            f.completionParams.success = 'yes';
-          }
-          try {
-            store.setRpdSuccessReturn(true);
-          } catch (_) {}
-          await handleRedirectComplete({
-            state: uri.queryParameters.state ?? f.preservedState,
-            clientToken: uri.queryParameters.client_token ?? f.preservedClientToken,
-            auto: uri.queryParameters.auto ?? f.preservedAuto,
-            verifyCompleted: false,
-          });
-        }
-      }
+    // After reversepennydrop URL finishes loading in WebView → hand off to Home/Bank.
+    if (!f.redirectHandled && !f.rpdSuccessHandled) {
+      maybeCompleteRpdFromUrl(urlStr, 'loaded');
     }
   }
 
@@ -2559,21 +2754,17 @@ export function WebViewPage(props: Props) {
       f.popupOpen = false;
       f.popupUrl = null;
       rerender();
-      // Digio popups (RPD + eSign): after popup closes, reload main page so it can
-      // pick up success params. Flutter gets this via real window.opener; RN does not.
-      const needsMainReload =
-        (isDigioEsignFlow() || isReversePennyDropFlow()) &&
+      // Flutter BP: popup-close reload is Digio eSign only — NOT RPD (hard reload breaks Digio).
+      if (
+        isDigioEsignFlow() &&
         ctrl.isReady &&
         !f.redirectHandled &&
-        !f.rpdSuccessHandled;
-      if (needsMainReload) {
+        !f.rpdSuccessHandled
+      ) {
         setTimeout(() => {
           if (!f.mounted || f.redirectHandled || f.rpdSuccessHandled) return;
           debugPrint('[WebView] Popup closed - reloading main page to fetch success state with params');
           ctrl.reload();
-          if (isReversePennyDropFlow()) {
-            startReversePennyPolling();
-          }
         }, 500);
       }
     }
@@ -2608,13 +2799,30 @@ export function WebViewPage(props: Props) {
       !f.redirectHandled &&
       !f.rpdSuccessHandled
     ) {
-      const completionParamKeys = ['success', 'transaction_id', 'reversepennydrop', 'reverse_pennydrop', 'esign'];
+      const completionParamKeys = [
+        'success',
+        'transaction_id',
+        'tr_id',
+        'reversepennydrop',
+        'reverse_pennydrop',
+        'meon_reverse_pennydrop',
+        'esign',
+      ];
       const hasCompletionParams = Object.keys(popupUri.queryParameters).some(key =>
         completionParamKeys.includes(key.toLowerCase()),
       );
       if (hasCompletionParams) {
-        if ('reversepennydrop' in popupUri.queryParameters || 'reverse_pennydrop' in popupUri.queryParameters) {
-          f.rpdSuccessHandled = true;
+        if (maybeCompleteRpdFromUrl(url, 'nav')) {
+          return false;
+        }
+        // Digio popup intermediate success — keep popup/main flow open for Meon redirect.
+        if (
+          isReversePennyDropFlow() ||
+          'tr_id' in popupUri.queryParameters ||
+          'transaction_id' in popupUri.queryParameters
+        ) {
+          debugPrint('[WebView][Popup] Digio partial RPD params — waiting for reversepennydrop URL');
+          return true;
         }
 
         void handleRedirectComplete({
@@ -2773,15 +2981,35 @@ export function WebViewPage(props: Props) {
       if (state === 'active') {
         if (isReversePennyDropFlow() && f.upiAppLaunched) {
           f.upiAppLaunched = false;
-          if (f.redirectHandled || f.rpdSuccessHandled) return;
-          // Flutter relies on Digio popup ↔ opener to advance after UPI. RN has no
-          // real opener, so poll/reload the main RPD page when returning from UPI.
-          debugPrint('[WebView] App resumed after RPD payment — starting refresh poll');
+          // Do NOT hard-reload Digio SPA (breaks payment state). Instead read
+          // location.href — Digio often lands on ?meon_reverse_pennydrop=... after UPI.
+          debugPrint(
+            '[WebView] App resumed after RPD payment — probing URL for meon_reverse_pennydrop',
+          );
           setTimeout(() => {
-            if (!f.mounted || f.redirectHandled || f.rpdSuccessHandled) return;
-            void reloadWebViewInternal({showToast: false});
-            startReversePennyPolling();
-          }, 1500);
+            void (async () => {
+              if (f.redirectHandled || f.rpdSuccessHandled || !f.mounted) return;
+              try {
+                const href = await ctrl.evaluate(
+                  'try { return String(window.location.href || ""); } catch (e) { return ""; }',
+                );
+                const urlStr = typeof href === 'string' ? href : String(href ?? '');
+                debugPrint(`[WebView] RPD post-UPI location.href=${urlStr}`);
+                if (urlStr.length > 0) {
+                  f.currentUrl = urlStr;
+                  captureCompletionParamsIfApplicable(urlStr);
+                  if (maybeCompleteRpdFromUrl(urlStr, 'nav')) {
+                    return;
+                  }
+                  if (maybeCompleteRpdFromUrl(urlStr, 'loaded')) {
+                    return;
+                  }
+                }
+              } catch (e) {
+                debugPrint(`[WebView] RPD post-UPI URL probe failed: ${e}`);
+              }
+            })();
+          }, 800);
         } else if (f.paymentAppLaunched) {
           // For iOS: auto-reload when returning from any payment app
           f.paymentAppLaunched = false;

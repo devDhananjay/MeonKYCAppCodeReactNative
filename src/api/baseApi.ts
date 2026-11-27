@@ -71,13 +71,16 @@ function applyBearerAndCsrf(headers: Record<string, string>, token: string | nul
   headers.Authorization = `Bearer ${token}`;
   const csrf = csrfFromAccessToken(token);
   if (csrf != null) headers['X-CSRF-TOKEN'] = csrf;
-  // Web KYC auth cookie is `journey_access_token=<jwt>` (see accessCookies.js).
-  // Also keep Flask `session_id` from JWT payload when present.
+  // Web KYC needs BOTH:
+  // - `journey_access_token=<jwt>`
+  // - Flask `session_id=...` from Set-Cookie on journey bootstrap (NOT inside the JWT).
+  // Without session_id, kyc_post returns "Looks like your session expired".
   const cookieParts: string[] = [];
   const existing = headers.Cookie?.trim();
   if (existing != null && existing.length > 0) cookieParts.push(existing);
   cookieParts.push(`journey_access_token=${token}`);
-  const sessionId = BaseAPI.sessionIdFromJwtAccessToken(token);
+  const sessionId =
+    StorageService.getJourneySessionId() ?? BaseAPI.sessionIdFromJwtAccessToken(token);
   if (sessionId != null) cookieParts.push(`session_id=${sessionId}`);
   headers.Cookie = cookieParts.join('; ');
 }

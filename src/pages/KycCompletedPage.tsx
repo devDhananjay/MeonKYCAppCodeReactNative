@@ -55,8 +55,8 @@ export function KycCompletedPage({company: widgetCompany, workflowName: widgetWo
         toStrOrNull(data?.workflow_id) ?? toStrOrNull(data?.id) ?? toStrOrNull(userDetails.workflow_id);
     }
 
-    const company = store.company ?? 'hkkr';
-    const workflowName = store.workflowName ?? 'inapp_kyc';
+    const company = store.company ?? 'STOCKART';
+    const workflowName = store.workflowName ?? 'individual_uat';
 
     debugPrint(
       `[KycCompletedPage] Stepper data - company: ${company}, workflowName: ${workflowName}, workflowId: ${workflowId}, position: ${currentPosition}`,

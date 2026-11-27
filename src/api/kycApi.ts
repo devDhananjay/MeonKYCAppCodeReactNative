@@ -9,8 +9,18 @@ import {
   encodeComponent,
   httpGet,
   journeyTokenFromSetCookie,
+  sessionIdFromSetCookie,
 } from './http';
 import {BaseAPI} from './baseApi';
+
+function setCookieHeaderValue(headers: Record<string, string>): string | null {
+  const direct = headers['set-cookie'];
+  if (direct != null && direct.length > 0) return direct;
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'set-cookie' && v != null && v.length > 0) return v;
+  }
+  return null;
+}
 
 function toBody(dataToSend: any): any {
   if (dataToSend != null && typeof dataToSend === 'object') return dataToSend;
@@ -100,41 +110,54 @@ export const KycAPI = {
     });
   },
 
-  /** Drop stale journey cookie + stored JWT (session overlap / fresh Send OTP). */
+  /** Drop stale journey/session cookies + stored JWT (overlap / expired / fresh Send OTP). */
   async clearJourneySession(company?: string, workflowName?: string): Promise<void> {
     const origin = EnvConfig.baseUrl.replace(/\/$/, '');
-    try {
-      await CookieManager.clearByName(origin, 'journey_access_token');
-    } catch (_) {
-      // ignore
-    }
+    const cookieNames = ['journey_access_token', 'session_id', 'session'];
+    const urls = [origin];
     if (company != null && workflowName != null) {
-      const url = `${origin}/${company}/${workflowName}`;
-      try {
-        await CookieManager.clearByName(url, 'journey_access_token');
-      } catch (_) {
-        // ignore
+      urls.push(`${origin}/${company}/${workflowName}`);
+    }
+    for (const url of urls) {
+      for (const name of cookieNames) {
+        try {
+          await CookieManager.clearByName(url, name);
+        } catch (_) {
+          // ignore
+        }
       }
     }
+    StorageService.setJourneySessionId(null);
     await StorageService.clearAuthTokens();
   },
 
   /**
    * Bootstrap web journey cookie by loading `/{company}/{workflow}` (same as browser first paint),
-   * then return `journey_access_token`.
+   * then return `journey_access_token` and store Flask `session_id` for kyc_post.
    */
   async bootstrapJourneyAccessToken(company: string, workflowName: string): Promise<string | null> {
     const origin = EnvConfig.baseUrl.replace(/\/$/, '');
     const path = `/${company}/${workflowName}`;
     const url = `${origin}${path}`;
     debugPrint(`[KycAPI] bootstrapJourney GET ${url}`);
+    StorageService.setJourneySessionId(null);
     try {
       await CookieManager.clearByName(origin, 'journey_access_token');
     } catch (_) {
       // ignore
     }
     try {
+      await CookieManager.clearByName(origin, 'session_id');
+    } catch (_) {
+      // ignore
+    }
+    try {
       await CookieManager.clearByName(url, 'journey_access_token');
+    } catch (_) {
+      // ignore
+    }
+    try {
+      await CookieManager.clearByName(url, 'session_id');
     } catch (_) {
       // ignore
     }
@@ -146,21 +169,18 @@ export const KycAPI = {
       },
       timeoutMs: BaseAPI.requestTimeout,
     });
-    let token = journeyTokenFromSetCookie(res.headers['set-cookie']);
-    // Some RN builds expose set-cookie under different casing / multi values already joined.
-    if (token == null || token.length === 0) {
-      for (const [k, v] of Object.entries(res.headers)) {
-        if (k.toLowerCase() === 'set-cookie') {
-          token = journeyTokenFromSetCookie(v);
-          if (token != null) break;
-        }
-      }
-    }
-    if (token == null || token.length === 0) {
+    const setCookie = setCookieHeaderValue(res.headers);
+    let token = journeyTokenFromSetCookie(setCookie);
+    let sessionId = sessionIdFromSetCookie(setCookie);
+    if (token == null || token.length === 0 || sessionId == null || sessionId.length === 0) {
       try {
         const cookies = await CookieManager.get(origin);
-        const v = cookies?.journey_access_token?.value;
-        if (v != null && v.length > 0) token = v;
+        if ((token == null || token.length === 0) && cookies?.journey_access_token?.value) {
+          token = cookies.journey_access_token.value;
+        }
+        if ((sessionId == null || sessionId.length === 0) && cookies?.session_id?.value) {
+          sessionId = cookies.session_id.value;
+        }
       } catch (e) {
         debugPrint(`[KycAPI] CookieManager.get failed: ${e}`);
       }
@@ -181,12 +201,32 @@ export const KycAPI = {
       }
     }
     if (token != null && token.length > 0) {
-      debugPrint(`[KycAPI] bootstrapJourney tokenLen=${token.length}`);
+      debugPrint(
+        `[KycAPI] bootstrapJourney tokenLen=${token.length} sessionIdLen=${sessionId?.length ?? 0}`,
+      );
+      if (sessionId != null && sessionId.length > 0) {
+        StorageService.setJourneySessionId(sessionId);
+        try {
+          await CookieManager.set(origin, {
+            name: 'session_id',
+            value: sessionId,
+            path: '/',
+            secure: true,
+          });
+        } catch (_) {
+          // ignore
+        }
+      } else {
+        debugPrint(
+          '[KycAPI] bootstrapJourney WARNING: no session_id in Set-Cookie — kyc_post may fail as expired',
+        );
+      }
       try {
         await CookieManager.set(origin, {
           name: 'journey_access_token',
           value: token,
           path: '/',
+          secure: true,
         });
       } catch (_) {
         // ignore
@@ -197,7 +237,7 @@ export const KycAPI = {
     debugPrint(
       `[KycAPI] bootstrapJourney FAILED status=${res.statusCode} headerKeys=${JSON.stringify(
         Object.keys(res.headers),
-      )} set-cookie=${res.headers['set-cookie'] ?? '(none)'} bodyHead=${res.body.substring(0, 180)}`,
+      )} set-cookie=${setCookie ?? '(none)'} bodyHead=${res.body.substring(0, 180)}`,
     );
     return null;
   },

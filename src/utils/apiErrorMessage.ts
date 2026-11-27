@@ -28,6 +28,10 @@ export function friendlyApiErrorMessage(
     return 'Something went wrong on our end. Please tap Try Again.';
   }
 
+  // Backend often returns snake_case tokens for OTP — never show "Something went wrong".
+  const otpFriendly = otpFriendlyMessage(lower, text);
+  if (otpFriendly != null) return otpFriendly;
+
   if (isTechnicalBackendToken(lower)) {
     return "We couldn't load this step right now. Please tap Try Again.";
   }
@@ -43,10 +47,36 @@ export function friendlyApiErrorMessage(
   return defaultForStatus(statusCode);
 }
 
+/** Maps invalid_otp / wrong otp tokens to clear copy. */
+function otpFriendlyMessage(lower: string, original: string): string | null {
+  if (
+    lower === 'invalid_otp' ||
+    lower === 'wrong_otp' ||
+    lower === 'incorrect_otp' ||
+    lower === 'otp_invalid' ||
+    lower === 'otp_mismatch' ||
+    lower === 'invalid otp' ||
+    lower === 'wrong otp' ||
+    lower === 'incorrect otp'
+  ) {
+    return 'Invalid OTP. Please try again.';
+  }
+  if (lower.includes('invalid') && lower.includes('otp')) {
+    return original.length <= 80 && original.includes(' ')
+      ? original.trim()
+      : 'Invalid OTP. Please try again.';
+  }
+  if (lower.includes('otp') && (lower.includes('expire') || lower.includes('expired'))) {
+    return 'OTP expired. Please resend and try again.';
+  }
+  return null;
+}
+
 function isTechnicalBackendToken(lower: string): boolean {
   if (lower.startsWith('from ')) return true;
   if (lower.includes('render_time_diverge')) return true;
   if (lower.includes('traceback')) return true;
+  // Allow known OTP tokens through otpFriendlyMessage first; other snake_case stay technical.
   if (/^[a-z][a-z0-9_]*$/.test(lower)) return true;
   return false;
 }

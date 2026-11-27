@@ -31,14 +31,14 @@ function AcceptedCheck({size = L.terms.checkbox}: {size?: number}) {
   );
 }
 
-/** Infinn logo badge */
+/** 1FCTrade logo badge */
 export function OnboardingLogo() {
   return (
     <Image
       source={AppAssets.brandLogo}
       style={{height: L.logo.height, width: L.logo.width}}
       resizeMode="contain"
-      accessibilityLabel="Infinn"
+      accessibilityLabel="1FCTrade"
     />
   );
 }
