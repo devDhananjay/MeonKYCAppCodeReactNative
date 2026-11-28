@@ -112,6 +112,11 @@ dependencies {
     // The version of react-native is set by the React Native Gradle Plugin
     implementation("com.facebook.react:react-android")
 
+    // Google Phone Number Hint (login mobile suggestions / one-tap fill)
+    implementation("com.google.android.gms:play-services-auth:21.3.0")
+    // SMS User Consent for OTP autofill (no READ_SMS permission)
+    implementation("com.google.android.gms:play-services-auth-api-phone:18.1.0")
+
     if (hermesEnabled.toBoolean()) {
         implementation("com.facebook.react:hermes-android")
     } else {

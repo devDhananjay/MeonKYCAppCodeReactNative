@@ -1,5 +1,6 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {ActivityIndicator, Pressable, Text, View} from 'react-native';
+import {ActivityIndicator, Platform, Pressable, Text, View} from 'react-native';
+import {startAndroidSmsOtpListener} from '../native/smsOtp';
 import {KycTheme} from '../theme/kycTheme';
 import {AnyMap, intTryParse} from '../utils/dartHelpers';
 import {ElevatedButton} from './MaterialButtons';
@@ -117,6 +118,8 @@ interface OtpVerifySectionProps {
   otpLength?: number;
   /** Kept for call-site compat; Figma always uses 6 boxes. */
   useSixBoxes?: boolean;
+  /** Mobile OTP: Android SMS User Consent + OS sms-otp / oneTimeCode hints. */
+  enableSmsAutofill?: boolean;
 }
 
 /** OTP verify block — Figma Mobile Individual card + six boxes + Continue→ */
@@ -131,11 +134,47 @@ export function OtpVerifySection({
   verifyLoading = false,
   resendLoading = false,
   otpLength = DEFAULT_OTP_LENGTH,
+  enableSmsAutofill = false,
 }: OtpVerifySectionProps) {
   const [otp, setOtp] = useState('');
+  const [autofillCode, setAutofillCode] = useState<string | null>(null);
   const {remaining, enabled} = useResendCooldown(otpExpiry);
   const requiredLength = otpLength > 0 ? otpLength : DEFAULT_OTP_LENGTH;
   const canSubmit = otp.length >= requiredLength;
+  const autoSubmittedRef = useRef<string | null>(null);
+  const verifyLoadingRef = useRef(verifyLoading);
+  verifyLoadingRef.current = verifyLoading;
+
+  const submitOtp = useCallback(
+    (value: string) => {
+      if (value.length < requiredLength) return;
+      if (verifyLoadingRef.current) return;
+      if (autoSubmittedRef.current === value) return;
+      autoSubmittedRef.current = value;
+      onVerify(value);
+    },
+    [onVerify, requiredLength],
+  );
+
+  useEffect(() => {
+    if (!verifyLoading) {
+      // Allow retry with a new code after verify finishes (e.g. wrong OTP).
+      autoSubmittedRef.current = null;
+    }
+  }, [verifyLoading]);
+
+  // Android: SMS User Consent → fill boxes + auto-verify.
+  useEffect(() => {
+    if (!enableSmsAutofill || Platform.OS !== 'android') return;
+    return startAndroidSmsOtpListener({
+      otpLength: requiredLength,
+      onOtp: code => {
+        setAutofillCode(code);
+        setOtp(code);
+        submitOtp(code);
+      },
+    });
+  }, [enableSmsAutofill, requiredLength, submitOtp, otpExpiry]);
 
   return (
     <View style={{alignSelf: 'stretch'}}>
@@ -190,8 +229,15 @@ export function OtpVerifySection({
       <OtpInputSixBoxes
         key={`otp-boxes-${requiredLength}`}
         length={requiredLength}
-        onChanged={v => setOtp(v)}
-        onComplete={v => setOtp(v)}
+        autofillCode={autofillCode}
+        onChanged={v => {
+          setOtp(v);
+          if (v.length < requiredLength) autoSubmittedRef.current = null;
+        }}
+        onComplete={v => {
+          setOtp(v);
+          submitOtp(v);
+        }}
       />
       <View style={{height: 16}} />
       <ResendRow remaining={remaining} enabled={enabled} resendLoading={resendLoading} onResendOtp={onResendOtp} />
@@ -209,7 +255,7 @@ export function OtpVerifySection({
         label="Continue"
         backgroundColor={!canSubmit || verifyLoading ? KycTheme.buttonDisabledPurple : KycTheme.primary}
         disabledBackgroundColor={KycTheme.buttonDisabledPurple}
-        onPress={!canSubmit || verifyLoading ? null : () => onVerify(otp)}
+        onPress={!canSubmit || verifyLoading ? null : () => submitOtp(otp)}
       />
     </View>
   );

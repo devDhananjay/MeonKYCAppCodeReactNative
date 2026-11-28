@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   - localhost cleartext: required for Metro (adb reverse -> http://localhost:8081)
-  - rudrashares domain: trusts Sectigo R46 chain (missing on many Android versions),
-    which otherwise causes OkHttp/fetch "Network request failed"
+  - rudrashares / meon.co.in: trust Sectigo R36 + R46 chain (missing on many Android
+    versions), which otherwise causes OkHttp/fetch "TypeError: Network request failed"
 -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false">
@@ -27,6 +27,20 @@
             <certificates src="user" />
             <certificates src="@raw/rudra_cert_0" />
             <certificates src="@raw/rudra_cert_1" />
+            <certificates src="@raw/rudra_cert_2" />
+        </trust-anchors>
+    </domain-config>
+
+    <!-- live.meon.co.in / *.meon.co.in — same Sectigo R36→R46 chain as rudrashares -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">live.meon.co.in</domain>
+        <domain includeSubdomains="true">meon.co.in</domain>
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+            <certificates src="@raw/meon_cert_1" />
+            <certificates src="@raw/meon_cert_2" />
+            <!-- Self-signed R46 root (also used for rudrashares) — covers older Android -->
             <certificates src="@raw/rudra_cert_2" />
         </trust-anchors>
     </domain-config>

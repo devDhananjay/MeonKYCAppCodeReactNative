@@ -1354,7 +1354,15 @@ export function isKraDetailsStep(
 ): boolean {
   const p = (position ?? '').toLowerCase();
   const l = (pageLabel ?? '').toLowerCase();
-  return p === 'kradetails' || l === 'kradetails';
+  // API uses kradetails / kradetails1 / kra_details etc.
+  return (
+    p === 'kradetails' ||
+    l === 'kradetails' ||
+    p.startsWith('kradetails') ||
+    l.startsWith('kradetails') ||
+    p.startsWith('kra_details') ||
+    l.startsWith('kra_details')
+  );
 }
 
 /** "Do You Want to continue with KRA details?" - user must be able to select Yes/No. */
@@ -1386,7 +1394,13 @@ export function isDigilockerStep(
 ): boolean {
   const p = (position ?? '').toLowerCase();
   const l = (pageLabel ?? '').toLowerCase();
-  return p === 'digilocker' || l === 'digilocker';
+  // API uses digilocker / digilocker9 / digilocker_verify etc.
+  return (
+    p === 'digilocker' ||
+    l === 'digilocker' ||
+    p.startsWith('digilocker') ||
+    l.startsWith('digilocker')
+  );
 }
 
 /** On [isDigilockerStep], all visible inputs (name, DOB, address, photo, etc.) are read-only. */

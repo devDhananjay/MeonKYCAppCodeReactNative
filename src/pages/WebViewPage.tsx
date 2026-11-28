@@ -58,6 +58,7 @@ import {
   MAIN_FRAME_BODY_TEXT_JS,
   NO_AUTO_SCROLL_JS,
   POPUP_CLOSE_HOOK_JS,
+  RPD_WINDOW_OPEN_HOOK_JS,
   READ_BLOB_BYTES_BODY_JS,
   RESET_ESIGN_GESTURE_JS,
   RPD_CONSOLE_SIGNING_RELOAD_JS,
@@ -136,6 +137,8 @@ function createFields(url: string, opts: {title?: string} = {}) {
     // Popup window (Digio etc.) for reverse_pennydrop
     popupUrl: null as string | null,
     popupOpen: false,
+    /** Bump when Digio URL replaces about:blank so Android remounts popup WebView. */
+    popupKey: 0,
     // Track if a UPI app was opened so we can auto-refresh on return
     upiAppLaunched: false,
     lastPaymentTargetPackage: null as string | null,
@@ -644,7 +647,40 @@ export function WebViewPage(props: Props) {
     const isAaFromStart =
       title.toLowerCase().includes('account aggregator') || isAccountAggregatorUrl(props.url);
     if (isAaFromStart) return ACCOUNT_AGGREGATOR_VIEWPORT_FIX_JS;
+    // Android Digio RPD: intercept window.open(about:blank) → openPopup message.
+    if (isReversePennyDropFlow() || isReversePennyDropUrl(props.url)) {
+      return RPD_WINDOW_OPEN_HOOK_JS;
+    }
     return undefined;
+  }
+
+  function forceHttpsMeonRpdUrl(url: string): string {
+    const lower = url.toLowerCase();
+    const isRpd =
+      lower.includes('reversepennydrop') ||
+      lower.includes('reverse_pennydrop') ||
+      lower.includes('meon_reverse_pennydrop') ||
+      lower.includes('rpd.meon');
+    if (isRpd && lower.startsWith('http://')) {
+      return `https://${url.substring('http://'.length)}`;
+    }
+    return url;
+  }
+
+  function openRpdPopupOverlay(url: string): void {
+    const trimmed = (url ?? '').trim();
+    if (!enablePopupWindows()) return;
+    const target =
+      trimmed.length === 0 || trimmed === 'about:blank'
+        ? 'about:blank'
+        : forceHttpsMeonRpdUrl(trimmed);
+    const prev = f.popupUrl;
+    const needsRemount = f.popupOpen && prev != null && prev !== target;
+    debugPrint(`[WebView] Opening RPD Digio popup overlay: ${target}`);
+    f.popupUrl = target;
+    f.popupOpen = true;
+    if (needsRemount) f.popupKey += 1;
+    rerender();
   }
 
   // ---------------------------------------------------------------------------
@@ -1568,13 +1604,20 @@ export function WebViewPage(props: Props) {
       clearInterval(f.reversePennyPollTimer);
       f.reversePennyPollTimer = null;
     }
+    // Android blocks cleartext — always upgrade Meon RPD return URLs to https.
+    const secureUrl = forceHttpsMeonRpdUrl(targetUrl);
     // eslint-disable-next-line no-console
-    console.warn('[RPD-DEBUG] Redirecting WebView to reversepennydrop URL:', targetUrl);
-    debugPrint(`[WebView] Loading Meon reversepennydrop return in WebView: ${targetUrl}`);
+    console.warn('[RPD-DEBUG] Redirecting WebView to reversepennydrop URL:', secureUrl);
+    debugPrint(`[WebView] Loading Meon reversepennydrop return in WebView: ${secureUrl}`);
+    // Close Digio popup so Meon return loads on the main WebView.
+    if (f.popupOpen) {
+      f.popupOpen = false;
+      f.popupUrl = null;
+    }
     showTransitionLoader('Redirecting…');
-    f.loadTarget = targetUrl;
+    f.loadTarget = secureUrl;
     f.webKey++;
-    f.currentUrl = targetUrl;
+    f.currentUrl = secureUrl;
     rerender();
   }
 
@@ -1866,6 +1909,8 @@ export function WebViewPage(props: Props) {
 
     if (isReversePennyDropFlow()) {
       f.upiAppLaunched = true;
+      // Fallback: Digio may not self-navigate after UPI — poll main page for return URL.
+      startReversePennyPolling();
       debugPrint(`[WebView] Marked payment app launched (RPD): ${url}`);
     } else {
       // For iOS: mark any payment app launch so we can reload on return
@@ -2347,6 +2392,17 @@ export function WebViewPage(props: Props) {
       return false;
     }
 
+    // Android cleartext block — rewrite Meon RPD http→https mid-navigation.
+    const httpsRpd = forceHttpsMeonRpdUrl(url);
+    if (httpsRpd !== url) {
+      debugPrint(`[WebView] Upgrading RPD cleartext → https: ${httpsRpd}`);
+      f.loadTarget = httpsRpd;
+      f.webKey++;
+      f.currentUrl = httpsRpd;
+      rerender();
+      return false;
+    }
+
     // Capture completion params from success/return URLs (e.g. ?success=yes&transaction_id=...)
     // Works for RPD, DigiLocker, and other segments - any URL with params before final workflow URL
     markDigilockerIfNeeded(url);
@@ -2719,6 +2775,9 @@ export function WebViewPage(props: Props) {
         } catch (_) {}
         f.rpdSigningSessionFlagReset = true;
       }
+      try {
+        ctrl.inject(RPD_WINDOW_OPEN_HOOK_JS);
+      } catch (_) {}
       await injectRpdConsoleSigningReload(ctrl);
       await injectRpdTimerOverride(ctrl);
     }
@@ -2738,12 +2797,14 @@ export function WebViewPage(props: Props) {
       return;
     }
 
-    // A real URL: show it in the overlay WebView (Flutter binds a windowId overlay; RN has no
-    // window handle so the target URL is loaded in the overlay instead).
+    // Digio (esp. Android) often opens about:blank first then navigates — still open overlay.
+    // Real Digio URLs also land here; RPD_WINDOW_OPEN_HOOK_JS covers location.assign after blank.
     if (popupUrl.length > 0 && popupUrl !== 'about:blank') {
-      f.popupUrl = popupUrl;
-      f.popupOpen = true;
-      rerender();
+      openRpdPopupOverlay(popupUrl);
+      return;
+    }
+    if (isReversePennyDropFlow() || isReversePennyDropUrl(props.url) || isReversePennyDropUrl(f.currentUrl)) {
+      openRpdPopupOverlay(popupUrl.length > 0 ? popupUrl : 'about:blank');
     }
   }
 
@@ -2785,6 +2846,14 @@ export function WebViewPage(props: Props) {
 
     if (shouldHandleExternally(url)) {
       void handleExternalUrl(url);
+      return false;
+    }
+
+    // Android cleartext block — rewrite Meon RPD http→https inside Digio popup too.
+    const httpsRpdPopup = forceHttpsMeonRpdUrl(url);
+    if (httpsRpdPopup !== url) {
+      debugPrint(`[WebView][Popup] Upgrading RPD cleartext → https: ${httpsRpdPopup}`);
+      openRpdPopupOverlay(httpsRpdPopup);
       return false;
     }
 
@@ -2880,6 +2949,11 @@ export function WebViewPage(props: Props) {
     if (isDigioGatewayUrl(urlStr)) {
       await injectRpdTimerOverride(popupCtrl);
     }
+
+    // Meon reversepennydrop may finish inside the Digio popup (not only main WebView).
+    if (!f.redirectHandled && !f.rpdSuccessHandled) {
+      maybeCompleteRpdFromUrl(urlStr, 'loaded');
+    }
   }
 
   function onMessage(e: WebViewMessageEvent, c: WebViewController, isPopup: boolean): void {
@@ -2909,6 +2983,15 @@ export function WebViewPage(props: Props) {
       case 'closeWindow':
         if (isPopup) onCloseWindow();
         break;
+      case 'openPopup': {
+        const openUrl = typeof msg.url === 'string' ? msg.url : '';
+        if (openUrl.length > 0 && openUrl !== 'about:blank') {
+          openRpdPopupOverlay(openUrl);
+        } else if (isReversePennyDropFlow() || isReversePennyDropUrl(props.url)) {
+          openRpdPopupOverlay(openUrl || 'about:blank');
+        }
+        break;
+      }
       case 'openerMsg':
         // Digio popup → opener.postMessage. Forward into the main WebView so the
         // RPD page can advance (Flutter gets this for free via windowId binding).
@@ -2983,31 +3066,36 @@ export function WebViewPage(props: Props) {
           f.upiAppLaunched = false;
           // Do NOT hard-reload Digio SPA (breaks payment state). Instead read
           // location.href — Digio often lands on ?meon_reverse_pennydrop=... after UPI.
+          // Android: Digio UPI usually runs in the popup WebView — probe that first.
           debugPrint(
             '[WebView] App resumed after RPD payment — probing URL for meon_reverse_pennydrop',
           );
           setTimeout(() => {
             void (async () => {
               if (f.redirectHandled || f.rpdSuccessHandled || !f.mounted) return;
-              try {
-                const href = await ctrl.evaluate(
-                  'try { return String(window.location.href || ""); } catch (e) { return ""; }',
-                );
-                const urlStr = typeof href === 'string' ? href : String(href ?? '');
-                debugPrint(`[WebView] RPD post-UPI location.href=${urlStr}`);
-                if (urlStr.length > 0) {
+              const probe = async (c: WebViewController, label: string): Promise<boolean> => {
+                try {
+                  if (!c.isReady) return false;
+                  const href = await c.evaluate(
+                    'try { return String(window.location.href || ""); } catch (e) { return ""; }',
+                  );
+                  const urlStr = typeof href === 'string' ? href : String(href ?? '');
+                  debugPrint(`[WebView] RPD post-UPI ${label} location.href=${urlStr}`);
+                  if (urlStr.length === 0) return false;
                   f.currentUrl = urlStr;
                   captureCompletionParamsIfApplicable(urlStr);
-                  if (maybeCompleteRpdFromUrl(urlStr, 'nav')) {
-                    return;
-                  }
-                  if (maybeCompleteRpdFromUrl(urlStr, 'loaded')) {
-                    return;
-                  }
+                  if (maybeCompleteRpdFromUrl(urlStr, 'nav')) return true;
+                  if (maybeCompleteRpdFromUrl(urlStr, 'loaded')) return true;
+                  return false;
+                } catch (e) {
+                  debugPrint(`[WebView] RPD post-UPI ${label} probe failed: ${e}`);
+                  return false;
                 }
-              } catch (e) {
-                debugPrint(`[WebView] RPD post-UPI URL probe failed: ${e}`);
+              };
+              if (f.popupOpen) {
+                if (await probe(popupCtrl, 'popup')) return;
               }
+              await probe(ctrl, 'main');
             })();
           }, 800);
         } else if (f.paymentAppLaunched) {
@@ -3184,6 +3272,7 @@ export function WebViewPage(props: Props) {
           }}>
           <View style={{width: '95%', height: '90%', borderRadius: 12, overflow: 'hidden', backgroundColor: '#FFFFFF'}}>
             <WebView
+              key={`rpd-popup-${f.popupKey}`}
               ref={popupWebRef as any}
               source={{uri: f.popupUrl}}
               originWhitelist={['*']}
@@ -3194,6 +3283,9 @@ export function WebViewPage(props: Props) {
               allowsInlineMediaPlayback
               mediaCapturePermissionGrantType="grant"
               setSupportZoom={false}
+              // Digio is cross-site — Android needs 3P cookies (match main WebView).
+              thirdPartyCookiesEnabled
+              sharedCookiesEnabled
               // Enable geolocation for popup WebView as well
               geolocationEnabled
               onShouldStartLoadWithRequest={(ev: ShouldStartLoadRequestEvent | ShouldStartLoadRequest): boolean =>

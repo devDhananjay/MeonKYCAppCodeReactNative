@@ -1,40 +1,49 @@
 {
   "project_info": {
-    "project_number": "1077626154170",
-    "project_id": "stoxbox-5daa8",
-    "storage_bucket": "stoxbox-5daa8.appspot.com"
+    "project_number": "874814033400",
+    "project_id": "kycsuperadmin",
+    "storage_bucket": "kycsuperadmin.firebasestorage.app"
   },
   "client": [
     {
       "client_info": {
-        "mobilesdk_app_id": "1:1077626154170:android:dd3a513aef1bb4cc4f6683",
+        "mobilesdk_app_id": "1:874814033400:android:9c7789df6cec4b8913da0d",
         "android_client_info": {
           "package_name": "com.meon.kyc"
         }
       },
       "oauth_client": [
         {
-          "client_id": "1077626154170-61kj6319g2tlhpig26uddesuio92d2oa.apps.googleusercontent.com",
+          "client_id": "874814033400-lcmbsmbvcifef2b8vea1ohostodcj6ib.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.meon.kyc",
+            "certificate_hash": "5e8f16062ea3cd2c4a0d547876baa6f38cabf625"
+          }
+        },
+        {
+          "client_id": "874814033400-vm0qhnrsq2hrfgh7luacclmi7po5tofb.apps.googleusercontent.com",
           "client_type": 3
         }
       ],
       "api_key": [
         {
-          "current_key": "AIzaSyAO3KYu4BOG5dmh0nI4BvAYoSiFm5aLR7c"
+          "current_key": "AIzaSyCmZuIneRnIpOtGB-9b9mk8MKPQwqMXq3M"
         }
       ],
       "services": {
         "appinvite_service": {
           "other_platform_oauth_client": [
             {
-              "client_id": "1077626154170-61kj6319g2tlhpig26uddesuio92d2oa.apps.googleusercontent.com",
+              "client_id": "874814033400-vm0qhnrsq2hrfgh7luacclmi7po5tofb.apps.googleusercontent.com",
               "client_type": 3
             },
             {
-              "client_id": "1077626154170-es9hivvnhu47uscieen8cgj8aq1afg7g.apps.googleusercontent.com",
+              "client_id": "874814033400-7r4jp6paojm9tuimvfvcj0j73verkn3m.apps.googleusercontent.com",
               "client_type": 2,
               "ios_info": {
-                "bundle_id": "com.meon.kyc"
+                "bundle_id": "com.meonkycadmin",
+                "app_store_id": "6740072910"
               }
             }
           ]

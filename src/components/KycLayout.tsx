@@ -70,11 +70,11 @@ function PageTitleText({title}: {title: string}) {
 function TitleBlock({title, subtitle}: {title?: string | null; subtitle?: string | null}) {
   if (title == null && subtitle == null) return null;
   return (
-    <View style={{marginBottom: KycTheme.spacingSection + 4}}>
+    <View style={{marginBottom: KycTheme.spacingLg}}>
       {title != null ? <PageTitleText title={title} /> : null}
       {subtitle != null ? (
         <>
-          <View style={{height: 10}} />
+          <View style={{height: 6}} />
           <Text style={{fontSize: 14, fontWeight: '400', color: KycTheme.textSecondary, lineHeight: 20}}>
             {subtitle}
           </Text>
@@ -116,13 +116,16 @@ export function KycLayout({
         <ScrollView
           style={{flex: 1, backgroundColor: KycTheme.background}}
           keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
           nestedScrollEnabled
           showsVerticalScrollIndicator
+          bounces
+          // flexGrow (not flex) so short pages still fill; content can grow past viewport and scroll.
           contentContainerStyle={{
             flexGrow: 1,
             paddingHorizontal: KycTheme.spacing2xl,
-            paddingTop: KycTheme.spacing2xl + 8,
-            paddingBottom: KycTheme.spacing2xl + 32,
+            paddingTop: KycTheme.spacingLg,
+            paddingBottom: KycTheme.spacing2xl + 40,
           }}>
           <View style={{maxWidth: 390, alignSelf: 'stretch', width: '100%'}}>
             <StepFade stepKey={fadeKey} durationMs={260}>

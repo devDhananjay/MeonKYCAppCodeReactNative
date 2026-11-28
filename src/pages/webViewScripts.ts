@@ -567,6 +567,75 @@ export const RESET_ESIGN_GESTURE_JS =
   'try { window.__meonUserGestureForDownload = false; window.__meonGesturePosted = false; } catch(e) {}';
 
 /**
+ * Android Digio RPD: Digio often does `window.open('about:blank')` then sets
+ * `popup.location`. RN has no Chrome `windowId`, so intercept and post the real URL.
+ */
+export const RPD_WINDOW_OPEN_HOOK_JS = `
+(function() {
+  try {
+    if (window.__meonRpdOpenHooked) return;
+    window.__meonRpdOpenHooked = true;
+    var origOpen = window.open;
+    function postOpen(url) {
+      try {
+        window.ReactNativeWebView.postMessage(JSON.stringify({ __meon: 'openPopup', url: String(url || '') }));
+      } catch (e) {}
+    }
+    window.open = function(url, name, specs) {
+      try {
+        var u = url == null ? '' : String(url);
+        if (!u || u === 'about:blank') {
+          var loc = {
+            href: 'about:blank',
+            assign: function(href) {
+              this.href = String(href || '');
+              postOpen(this.href);
+            },
+            replace: function(href) { this.assign(href); }
+          };
+          var fake = {
+            closed: false,
+            document: { write: function() {}, close: function() {} },
+            close: function() {
+              this.closed = true;
+              try { window.ReactNativeWebView.postMessage(JSON.stringify({ __meon: 'closeWindow' })); } catch (e) {}
+            },
+            focus: function() {},
+            blur: function() {},
+            postMessage: function() {},
+            opener: window
+          };
+          try {
+            Object.defineProperty(fake, 'location', {
+              configurable: true,
+              get: function() { return loc; },
+              set: function(v) { loc.assign(String(v)); }
+            });
+          } catch (e2) {
+            fake.location = loc;
+          }
+          return fake;
+        }
+        postOpen(u);
+        return {
+          closed: false,
+          close: function() {
+            this.closed = true;
+            try { window.ReactNativeWebView.postMessage(JSON.stringify({ __meon: 'closeWindow' })); } catch (e) {}
+          },
+          focus: function() {},
+          location: { href: u }
+        };
+      } catch (err) {
+        return origOpen ? origOpen.apply(window, arguments) : null;
+      }
+    };
+  } catch (e) {}
+})();
+true;
+`;
+
+/**
  * RN-only: popup bridge for Digio RPD.
  * Flutter binds the popup via `windowId` so `window.opener` works. RN loads a
  * detached WebView, so we shim opener + window.close and forward to native.

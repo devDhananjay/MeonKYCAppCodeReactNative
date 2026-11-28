@@ -1,4 +1,5 @@
 import {stat, writeFile, CachesDirectoryPath} from '@dr.pogodin/react-native-fs';
+import {viewDocument} from '@react-native-documents/viewer';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   ActivityIndicator,
@@ -50,7 +51,7 @@ const kFieldFontSize = 16;
 const kFieldLineHeight = kFieldFontSize * 1.35;
 const kSelectFieldHeight = 52.0;
 /** Cap so extremely long paste does not blow the form. */
-const kAutoGrowMaxLines = 10;
+const kAutoGrowMaxLines = 6;
 const kFieldVerticalPad = 28; // paddingVertical 14 + 14
 /** Normal single-line field height. */
 const kFieldMinHeight = 52;
@@ -133,6 +134,10 @@ export interface FormFieldWidgetProps {
   apiFieldMeta?: AnyMap | null;
   /** When true (PAN / detailspan / kradetails steps), date fields show **DD/MM/YYYY** instead of MM/dd/yyyy. */
   useDdMmYyyyDateDisplay?: boolean;
+  /** Web Confirm PAN card: purple labels + underline inputs inside lavender shell. */
+  appearance?: 'default' | 'panWeb';
+  /** Fired when the text/number input gains focus (e.g. Android phone hint). */
+  onFieldFocus?: (() => void) | null;
 }
 
 function lc(v: any): string {
@@ -160,6 +165,7 @@ function InputShell({
   alignItems = 'center',
   style,
   filled,
+  underline,
 }: {
   focused: boolean;
   prefix?: React.ReactNode;
@@ -170,7 +176,30 @@ function InputShell({
   style?: any;
   /** Figma mobile/login fields: gray fill */
   filled?: boolean;
+  /** Web PAN card: transparent + bottom border only. */
+  underline?: boolean;
 }) {
+  if (underline) {
+    return (
+      <View
+        style={[
+          {
+            flexDirection: 'row',
+            alignItems,
+            backgroundColor: 'transparent',
+            borderBottomWidth: focused ? 1.5 : 1,
+            borderBottomColor: focused ? '#7C6FAF' : '#C9C2E0',
+            minHeight: minHeight ?? 44,
+            paddingBottom: 2,
+          },
+          style,
+        ]}>
+        {prefix}
+        {children}
+        {suffix}
+      </View>
+    );
+  }
   return (
     <View
       style={[
@@ -200,16 +229,25 @@ function PrefixIcon({name}: {name: MaterialIconName}) {
   );
 }
 
-function Label({text, mandatory}: {text: string; mandatory: boolean}) {
+function Label({
+  text,
+  mandatory,
+  color,
+}: {
+  text: string;
+  mandatory: boolean;
+  color?: string;
+}) {
   // Groww layout: sentence-case muted labels (1FC colors)
   const label = text.trim();
+  if (label.length === 0) return null;
   return (
-    <View style={{paddingBottom: 10}}>
+    <View style={{paddingBottom: 6}}>
       <Text
         style={{
           fontSize: 13,
           fontWeight: '500',
-          color: KycTheme.textSecondary,
+          color: color ?? KycTheme.textSecondary,
           lineHeight: 18,
         }}>
         {label}
@@ -283,8 +321,27 @@ function isImagePath(path: string): boolean {
   return ext === 'jpg' || ext === 'jpeg' || ext === 'png' || ext === 'gif' || ext === 'webp';
 }
 
+function isPdfPath(path: string, mimeType?: string): boolean {
+  const mime = (mimeType ?? '').toLowerCase();
+  if (mime.includes('pdf')) return true;
+  return path.split('.').pop()!.toLowerCase() === 'pdf';
+}
+
 function fileUri(path: string): string {
   return path.includes('://') ? path : `file://${path}`;
+}
+
+function mimeForPickedFile(file: PickedFile): string | undefined {
+  if (file.mimeType != null && file.mimeType.length > 0) return file.mimeType;
+  if (isPdfPath(file.path)) return 'application/pdf';
+  if (isImagePath(file.path)) {
+    const ext = file.path.split('.').pop()!.toLowerCase();
+    if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+    if (ext === 'png') return 'image/png';
+    if (ext === 'gif') return 'image/gif';
+    if (ext === 'webp') return 'image/webp';
+  }
+  return undefined;
 }
 
 function SelectedFilePreview({file}: {file: PickedFile}) {
@@ -307,10 +364,14 @@ function SelectedFilePreview({file}: {file: PickedFile}) {
   }
   return (
     <View style={{alignItems: 'center'}}>
-      <MaterialIcon name="insert_drive_file" size={48} color="#1E88E5" />
+      <MaterialIcon
+        name={isPdfPath(file.path, file.mimeType) ? 'picture_as_pdf' : 'insert_drive_file'}
+        size={48}
+        color="#1E88E5"
+      />
       <View style={{height: 8}} />
       <Text numberOfLines={1} ellipsizeMode="tail" style={{fontWeight: '500', color: KycTheme.textPrimary}}>
-        {file.path.split('/').pop()}
+        {file.name || file.path.split('/').pop()}
       </Text>
     </View>
   );
@@ -367,12 +428,16 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
     googleSignInLoading = false,
     apiFieldMeta,
     useDdMmYyyyDateDisplay = false,
+    appearance = 'default',
+    onFieldFocus = null,
   } = props;
 
   // ---------------------------------------------------------------- field-kind getters
   const nameLc = name.toLowerCase();
   const displayLc = displayName.toLowerCase();
   const validationLc = lc(validation);
+  const isPanWeb = appearance === 'panWeb';
+  const panLabelColor = '#7C6FAF';
 
   const isMobileField =
     validationLc === 'mobile' ||
@@ -410,6 +475,24 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
     type === 'date' || nameLc.includes('date') || displayLc.includes('date') || validationLc === 'date' || validationLc === 'dob';
   const usesDdMmYyyyManualEntry = useDdMmYyyyDateDisplay && (type === 'date' ? true : isDobLikeField || isDateLikeField);
   const isSignatureField = nameLc.includes('signature') || displayLc.includes('signature');
+  const isPanNameField =
+    nameLc === 'name' || nameLc === 'full_name' || nameLc === 'pan_name' || displayLc === 'name';
+  const panWebPlaceholder = (): string => {
+    if (!isPanWeb) return displayName;
+    if (isPanField) return 'PAN Number';
+    if (isDobLikeField || usesDdMmYyyyManualEntry) return 'DD-MM-YYYY';
+    if (isPanNameField) return 'Name';
+    return displayName;
+  };
+  const panWebDisplayName = (): string => {
+    if (!isPanWeb) return displayName;
+    if (isPanField) return 'Permanent Account Number';
+    if (isDobLikeField || usesDdMmYyyyManualEntry) return 'Date of Birth';
+    if (isPanNameField) return 'Name';
+    return displayName;
+  };
+  const fieldLabel = panWebDisplayName();
+  const fieldPlaceholder = panWebPlaceholder();
 
   const formatDdMmYyyyDisplayIfNeeded = (raw: string): string => {
     if (!useDdMmYyyyDateDisplay || raw.trim().length === 0) return raw;
@@ -471,6 +554,9 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
   const [pdfVerificationError, setPdfVerificationError] = useState('');
   const [encryptedPdfFile, setEncryptedPdfFile] = useState<PickedFile | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
+  /** Full-screen image preview for uploaded income proof / other file fields. */
+  const [imagePreviewUri, setImagePreviewUri] = useState<string | null>(null);
+  const [filePreviewOpening, setFilePreviewOpening] = useState(false);
   const [showInlineSignaturePad, setShowInlineSignaturePad] = useState(false);
   const [signaturePoints, setSignaturePoints] = useState<SignaturePoint[]>([]);
   const signaturePointsRef = useRef<SignaturePoint[]>([]);
@@ -630,6 +716,9 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
   const onInputFocus = () => {
     focusedRef.current = true;
     setFocused(true);
+    try {
+      onFieldFocus?.();
+    } catch (_) {}
   };
   const onInputBlur = () => {
     focusedRef.current = false;
@@ -799,6 +888,70 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
     onChange(name, null);
   };
 
+  /** Open uploaded file (income proof PDF/image, etc.) in a full preview. */
+  const previewSelectedFile = async (file: PickedFile) => {
+    if (filePreviewOpening) return;
+    setFilePreviewOpening(true);
+    try {
+      if (isImagePath(file.path)) {
+        setImagePreviewUri(fileUri(file.path));
+        return;
+      }
+      const uri = fileUri(file.path);
+      const mimeType = mimeForPickedFile(file);
+      debugPrint(`[FormField] preview file uri=${uri} mime=${mimeType ?? 'n/a'}`);
+      await viewDocument({uri, mimeType});
+    } catch (e: any) {
+      debugPrint(`[FormField] preview failed: ${e}`);
+      const msg = toStr(e?.message ?? e);
+      if (/No Activity found|ActivityNotFound|no app/i.test(msg)) {
+        Fluttertoast.showToast({
+          msg: 'Unable to open file. Please install a PDF/image viewer and try again.',
+          gravity: 'TOP',
+          long: true,
+        });
+      } else {
+        Fluttertoast.showToast({
+          msg: 'Unable to preview file. Please try again.',
+          gravity: 'TOP',
+        });
+      }
+    } finally {
+      setFilePreviewOpening(false);
+    }
+  };
+
+  const renderSelectedFileActions = (file: PickedFile) => (
+    <View style={{alignItems: 'center', width: '100%'}}>
+      <Pressable
+        onPress={() => {
+          void previewSelectedFile(file);
+        }}
+        disabled={filePreviewOpening}
+        style={{alignSelf: 'stretch', alignItems: 'center'}}>
+        <SelectedFilePreview file={file} />
+      </Pressable>
+      <View style={{height: 12}} />
+      <View style={{flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8}}>
+        <OutlinedButton
+          label={filePreviewOpening ? 'Opening…' : 'Preview'}
+          paddingVertical={10}
+          paddingHorizontal={16}
+          borderColor={KycTheme.primary}
+          foregroundColor={KycTheme.primary}
+          onPress={
+            filePreviewOpening
+              ? null
+              : () => {
+                  void previewSelectedFile(file);
+                }
+          }
+        />
+        <TextButton label="Remove" paddingHorizontal={12} paddingVertical={10} onPress={removeSelectedOrPendingFile} />
+      </View>
+    </View>
+  );
+
   // ---------------------------------------------------------------- signature pad
   const clampSignaturePoint = (x: number, y: number): SignaturePoint => {
     const {width, height} = signatureDrawSize.current;
@@ -883,34 +1036,55 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
 
   const buildDdMmYyyyManualField = () => (
     <View>
-      <Label text={displayName} mandatory={mandatory} />
+      <Label text={fieldLabel} mandatory={mandatory} color={isPanWeb ? panLabelColor : undefined} />
       <InputShell
         focused={focused}
-        prefix={fieldIconName() ? <PrefixIcon name={fieldIconName()!} /> : null}
+        underline={isPanWeb}
+        prefix={!isPanWeb && fieldIconName() ? <PrefixIcon name={fieldIconName()!} /> : null}
         suffix={
-          disable ? null : (
+          disable || isPanWeb ? null : (
             <Pressable onPress={openDdMmYyyyPicker} style={{width: 48, height: 48, alignItems: 'center', justifyContent: 'center'}}>
               <MaterialIcon name="calendar_today_outlined" color={KycTheme.textSecondary} />
             </Pressable>
           )
         }>
-        <TextInput
-          ref={inputRef}
-          value={text}
-          editable={!disable}
-          onChangeText={onDdMmYyyyChanged}
-          onFocus={onInputFocus}
-          onBlur={onInputBlur}
-          onSubmitEditing={commitDdMmYyyyToFormData}
-          placeholder="DD/MM/YYYY"
-          placeholderTextColor={KycTheme.textSecondary}
-          keyboardType={Platform.OS === 'ios' ? 'numbers-and-punctuation' : 'default'}
-          maxLength={10}
-          style={[
-            textColorStyle,
-            {flex: 1, paddingVertical: 14, paddingLeft: fieldIconName() ? 0 : 16, paddingRight: 0},
-          ]}
-        />
+        {disable ? (
+          <Text
+            style={[
+              textColorStyle,
+              {
+                flex: 1,
+                paddingVertical: isPanWeb ? 10 : 14,
+                paddingLeft: isPanWeb || !fieldIconName() ? (isPanWeb ? 0 : 16) : 0,
+                paddingRight: 16,
+              },
+            ]}>
+            {text.length > 0 ? text : ' '}
+          </Text>
+        ) : (
+          <TextInput
+            ref={inputRef}
+            value={text}
+            editable
+            onChangeText={onDdMmYyyyChanged}
+            onFocus={onInputFocus}
+            onBlur={onInputBlur}
+            onSubmitEditing={commitDdMmYyyyToFormData}
+            placeholder={isPanWeb ? 'DD-MM-YYYY' : 'DD/MM/YYYY'}
+            placeholderTextColor={isPanWeb ? '#A59BC8' : KycTheme.textSecondary}
+            keyboardType={Platform.OS === 'ios' ? 'numbers-and-punctuation' : 'default'}
+            maxLength={10}
+            style={[
+              textColorStyle,
+              {
+                flex: 1,
+                paddingVertical: isPanWeb ? 10 : 14,
+                paddingLeft: isPanWeb || !fieldIconName() ? (isPanWeb ? 0 : 16) : 0,
+                paddingRight: 0,
+              },
+            ]}
+          />
+        )}
       </InputShell>
     </View>
   );
@@ -960,7 +1134,6 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
     const cpl = Math.max(10, iconName ? charsPerLine - 2 : charsPerLine);
     const needsGrow = textNeedsGrow(text, cpl);
     const growH = needsGrow ? resolveGrowHeight(text, cpl) : kFieldMinHeight;
-    const atMax = needsGrow && estimateWrappedLineCount(text, cpl) >= kAutoGrowMaxLines;
     const filter = (v: string): string => {
       if (isMobileField) return v.replace(/\D/g, '').substring(0, 10);
       if (isPanField) return v.replace(/[^A-Za-z0-9]/g, '').substring(0, 10);
@@ -968,18 +1141,22 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
       if (isNoSpecialCharacterField) return v.replace(/[^a-zA-Z\s'\-]/g, '');
       return v;
     };
+    const showIcon = !isPanWeb && iconName != null;
     return (
       <View>
         {/* Figma login: page subtitle covers mobile label — skip uppercase field label */}
-        {!isMobileField ? <Label text={displayName} mandatory={mandatory} /> : null}
+        {!isMobileField ? (
+          <Label text={fieldLabel} mandatory={mandatory} color={isPanWeb ? panLabelColor : undefined} />
+        ) : null}
         <InputShell
           focused={focused}
           filled={isMobileField}
+          underline={isPanWeb}
           alignItems={needsGrow ? 'flex-start' : 'center'}
           prefix={
-            iconName ? (
+            showIcon ? (
               <View style={needsGrow ? {paddingTop: 2} : undefined}>
-                <PrefixIcon name={iconName} />
+                <PrefixIcon name={iconName!} />
               </View>
             ) : null
           }>
@@ -995,49 +1172,71 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
               +91
             </Text>
           ) : null}
-          <TextInput
-            ref={inputRef}
-            value={text}
-            editable={!disable}
-            multiline={needsGrow}
-            scrollEnabled={needsGrow ? atMax : false}
-            onContentSizeChange={
-              needsGrow || !isCompactSingleLineField
-                ? e => onGrowContentSize(e.nativeEvent.contentSize.height, text, cpl)
-                : undefined
-            }
-            onChangeText={v => {
-              const f = filter(v);
-              if (!textNeedsGrow(f, cpl)) setMeasuredInputHeight(0);
-              setText(f);
-              onChange(name, f);
-            }}
-            onFocus={onInputFocus}
-            onBlur={onInputBlur}
-            placeholder={isMobileField ? 'Enter mobile number' : displayName}
-            placeholderTextColor={KycTheme.input.hintColor}
-            keyboardType={isMobileField || isTradingExperienceField ? 'number-pad' : 'default'}
-            autoCapitalize={isPanField ? 'characters' : 'none'}
-            autoCorrect={false}
-            maxLength={isMobileField ? 10 : isPanField ? 10 : isTradingExperienceField ? 2 : undefined}
-            textAlignVertical={needsGrow ? 'top' : 'center'}
-            style={[
-              textColorStyle,
-              {
-                flex: 1,
-                paddingVertical: 14,
-                paddingLeft: iconName || isMobileField ? 0 : 16,
-                paddingRight: 16,
-                fontWeight: isMobileField ? '600' : '400',
-                ...(needsGrow
-                  ? {
-                      height: growH,
-                      minHeight: kFieldMinHeight,
-                    }
-                  : null),
-              },
-            ]}
-          />
+          {disable ? (
+            // Read-only (DigiLocker etc.): Text avoids Android TextInput stealing ScrollView pans.
+            <Text
+              style={[
+                textColorStyle,
+                {
+                  flex: 1,
+                  paddingVertical: isPanWeb ? 10 : 14,
+                  paddingLeft: showIcon || isMobileField ? 0 : isPanWeb ? 0 : 16,
+                  paddingRight: 16,
+                  fontWeight: isMobileField ? '600' : '400',
+                  ...(needsGrow ? {minHeight: growH} : null),
+                },
+              ]}>
+              {text.length > 0 ? text : ' '}
+            </Text>
+          ) : (
+            <TextInput
+              ref={inputRef}
+              value={text}
+              editable
+              multiline={needsGrow}
+              scrollEnabled={false}
+              onContentSizeChange={
+                needsGrow || !isCompactSingleLineField
+                  ? e => onGrowContentSize(e.nativeEvent.contentSize.height, text, cpl)
+                  : undefined
+              }
+              onChangeText={v => {
+                const f = filter(v);
+                if (!textNeedsGrow(f, cpl)) setMeasuredInputHeight(0);
+                setText(f);
+                onChange(name, f);
+              }}
+              onFocus={onInputFocus}
+              onBlur={onInputBlur}
+              placeholder={isMobileField ? 'Enter mobile number' : fieldPlaceholder}
+              placeholderTextColor={isPanWeb ? '#A59BC8' : KycTheme.input.hintColor}
+              keyboardType={isMobileField || isTradingExperienceField ? 'number-pad' : 'default'}
+              autoCapitalize={isPanField ? 'characters' : 'none'}
+              autoCorrect={false}
+              autoComplete={isMobileField ? 'tel' : 'off'}
+              textContentType={isMobileField ? 'telephoneNumber' : 'none'}
+              importantForAutofill={isMobileField ? 'yes' : 'auto'}
+              maxLength={isMobileField ? 10 : isPanField ? 10 : isTradingExperienceField ? 2 : undefined}
+              textAlignVertical={needsGrow ? 'top' : 'center'}
+              style={[
+                textColorStyle,
+                {
+                  flex: needsGrow ? undefined : 1,
+                  width: needsGrow ? '100%' : undefined,
+                  paddingVertical: isPanWeb ? 10 : 14,
+                  paddingLeft: showIcon || isMobileField ? 0 : isPanWeb ? 0 : 16,
+                  paddingRight: 16,
+                  fontWeight: isMobileField ? '600' : '400',
+                  ...(needsGrow
+                    ? {
+                        height: growH,
+                        minHeight: kFieldMinHeight,
+                      }
+                    : null),
+                },
+              ]}
+            />
+          )}
         </InputShell>
       </View>
     );
@@ -1052,109 +1251,141 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
     const cpl = Math.max(10, iconName ? charsPerLine - 2 : charsPerLine);
     const needsGrow = textNeedsGrow(text, cpl);
     const growH = needsGrow ? resolveGrowHeight(text, cpl) : kFieldMinHeight;
-    const atMax = needsGrow && estimateWrappedLineCount(text, cpl) >= kAutoGrowMaxLines;
     const filter = (v: string): string => {
       if (isTradingExperienceField) return v.replace(/\D/g, '').substring(0, 2);
       return v;
     };
+    const showIcon = !isPanWeb && iconName != null;
     return (
       <View>
-        <Label text={displayName} mandatory={mandatory} />
+        <Label text={fieldLabel} mandatory={mandatory} color={isPanWeb ? panLabelColor : undefined} />
         <InputShell
           focused={focused}
+          underline={isPanWeb}
           alignItems={needsGrow ? 'flex-start' : 'center'}
           prefix={
-            iconName ? (
+            showIcon ? (
               <View style={needsGrow ? {paddingTop: 2} : undefined}>
-                <PrefixIcon name={iconName} />
+                <PrefixIcon name={iconName!} />
               </View>
             ) : null
           }>
-          <TextInput
-            ref={inputRef}
-            value={text}
-            editable={!disable}
-            multiline={needsGrow}
-            scrollEnabled={needsGrow ? atMax : false}
-            onContentSizeChange={
-              needsGrow || !isCompactSingleLineField
-                ? e => onGrowContentSize(e.nativeEvent.contentSize.height, text, cpl)
-                : undefined
-            }
-            onChangeText={v => {
-              const f = filter(v);
-              if (!textNeedsGrow(f, cpl)) setMeasuredInputHeight(0);
-              setText(f);
-              onChange(name, f);
-            }}
-            onFocus={onInputFocus}
-            onBlur={onInputBlur}
-            placeholder={displayName}
-            placeholderTextColor={KycTheme.textSecondary}
-            keyboardType="numeric"
-            maxLength={isTradingExperienceField ? 2 : undefined}
-            textAlignVertical={needsGrow ? 'top' : 'center'}
-            style={[
-              textColorStyle,
-              {
-                flex: 1,
-                paddingVertical: 14,
-                paddingLeft: iconName ? 0 : 16,
-                paddingRight: 16,
-                ...(needsGrow
-                  ? {
-                      height: growH,
-                      minHeight: kFieldMinHeight,
-                    }
-                  : null),
-              },
-            ]}
-          />
+          {disable ? (
+            <Text
+              style={[
+                textColorStyle,
+                {
+                  flex: 1,
+                  paddingVertical: isPanWeb ? 10 : 14,
+                  paddingLeft: showIcon ? 0 : isPanWeb ? 0 : 16,
+                  paddingRight: 16,
+                  ...(needsGrow ? {minHeight: growH} : null),
+                },
+              ]}>
+              {text.length > 0 ? text : ' '}
+            </Text>
+          ) : (
+            <TextInput
+              ref={inputRef}
+              value={text}
+              editable
+              multiline={needsGrow}
+              scrollEnabled={false}
+              onContentSizeChange={
+                needsGrow || !isCompactSingleLineField
+                  ? e => onGrowContentSize(e.nativeEvent.contentSize.height, text, cpl)
+                  : undefined
+              }
+              onChangeText={v => {
+                const f = filter(v);
+                if (!textNeedsGrow(f, cpl)) setMeasuredInputHeight(0);
+                setText(f);
+                onChange(name, f);
+              }}
+              onFocus={onInputFocus}
+              onBlur={onInputBlur}
+              placeholder={fieldPlaceholder}
+              placeholderTextColor={isPanWeb ? '#A59BC8' : KycTheme.textSecondary}
+              keyboardType="numeric"
+              maxLength={isTradingExperienceField ? 2 : undefined}
+              textAlignVertical={needsGrow ? 'top' : 'center'}
+              style={[
+                textColorStyle,
+                {
+                  flex: needsGrow ? undefined : 1,
+                  width: needsGrow ? '100%' : undefined,
+                  paddingVertical: isPanWeb ? 10 : 14,
+                  paddingLeft: showIcon ? 0 : isPanWeb ? 0 : 16,
+                  paddingRight: 16,
+                  ...(needsGrow
+                    ? {
+                        height: growH,
+                        minHeight: kFieldMinHeight,
+                      }
+                    : null),
+                },
+              ]}
+            />
+          )}
         </InputShell>
       </View>
     );
   };
 
   const buildTextArea = () => {
-    const minLines = rows ?? 3;
+    const minLines = Math.min(rows ?? 3, 4);
     const maxLines = Math.max(minLines, kAutoGrowMaxLines);
     const cpl = Math.max(8, charsPerLine);
     const growH = resolveGrowHeight(text, cpl, minLines, maxLines);
-    const atMax = estimateWrappedLineCount(text, cpl) >= maxLines && text.trim().length > 0;
     return (
       <View>
         <Label text={displayName} mandatory={mandatory} />
         <InputShell focused={focused} alignItems="flex-start">
-          <TextInput
-            ref={inputRef}
-            value={text}
-            editable={!disable}
-            multiline
-            scrollEnabled={atMax}
-            onContentSizeChange={e =>
-              onGrowContentSize(e.nativeEvent.contentSize.height, text, cpl, minLines, maxLines)
-            }
-            onChangeText={v => {
-              if (v.length === 0) setMeasuredInputHeight(0);
-              setText(v);
-              onChange(name, v);
-            }}
-            onFocus={onInputFocus}
-            onBlur={onInputBlur}
-            placeholder={displayName}
-            placeholderTextColor={KycTheme.textSecondary}
-            textAlignVertical="top"
-            style={[
-              textColorStyle,
-              {
-                flex: 1,
-                height: growH,
-                minHeight: Math.max(kFieldMinHeight, minLines * kFieldLineHeight + kFieldVerticalPad),
-                paddingVertical: 14,
-                paddingHorizontal: 16,
-              },
-            ]}
-          />
+          {disable ? (
+            <Text
+              style={[
+                textColorStyle,
+                {
+                  width: '100%',
+                  minHeight: Math.max(kFieldMinHeight, minLines * kFieldLineHeight + kFieldVerticalPad),
+                  paddingVertical: 14,
+                  paddingHorizontal: 16,
+                },
+              ]}>
+              {text.length > 0 ? text : ' '}
+            </Text>
+          ) : (
+            <TextInput
+              ref={inputRef}
+              value={text}
+              editable
+              multiline
+              scrollEnabled={false}
+              onContentSizeChange={e =>
+                onGrowContentSize(e.nativeEvent.contentSize.height, text, cpl, minLines, maxLines)
+              }
+              onChangeText={v => {
+                if (v.length === 0) setMeasuredInputHeight(0);
+                setText(v);
+                onChange(name, v);
+              }}
+              onFocus={onInputFocus}
+              onBlur={onInputBlur}
+              placeholder={displayName}
+              placeholderTextColor={KycTheme.textSecondary}
+              textAlignVertical="top"
+              style={[
+                textColorStyle,
+                {
+                  width: '100%',
+                  height: growH,
+                  minHeight: Math.max(kFieldMinHeight, minLines * kFieldLineHeight + kFieldVerticalPad),
+                  paddingVertical: 14,
+                  paddingHorizontal: 16,
+                },
+              ]}
+            />
+          )}
         </InputShell>
       </View>
     );
@@ -1534,6 +1765,99 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
       );
     }
 
+    // Web parity: Yes / No as two side-by-side bordered cards (F&O + Add Nominee).
+    // Label+value both "Yes" → "yes yes"; check tokens separately.
+    const isYesNoToken = (raw: string) => {
+      const t = raw.toLowerCase().replace(/\s+/g, ' ').trim();
+      return t === 'yes' || t === 'no' || t === 'y' || t === 'n';
+    };
+    const isYesNoPair =
+      parsed.length === 2 &&
+      parsed.every(p => isYesNoToken(p.optLabel) || isYesNoToken(p.optValue));
+    const isActivateFnoField =
+      nameLc.includes('activate_fno') ||
+      nameLc.includes('fno') ||
+      displayLc.includes('f&o') ||
+      displayLc.includes('f & o') ||
+      displayLc.includes('fno') ||
+      (displayLc.includes('activate') && displayLc.includes('fo'));
+    const isAddNomineeField =
+      nameLc === 'add_nominee' ||
+      nameLc.includes('add_nominee') ||
+      (displayLc.includes('add') && displayLc.includes('nominee'));
+    // F&O / nominee Yes-No → web-style side-by-side cards
+    const useYesNoCards = isYesNoPair && (isActivateFnoField || isAddNomineeField);
+
+    if (useYesNoCards) {
+      return (
+        <View>
+          <Label text={displayName} mandatory={mandatory} />
+          <View style={{marginTop: 10, flexDirection: 'row', alignItems: 'stretch'}}>
+            {parsed.map(({optValue, optLabel, i}) => {
+              const selected =
+                groupValue === optValue ||
+                groupValue === optLabel ||
+                (groupValue != null &&
+                  groupValue.toLowerCase() === optValue.toLowerCase()) ||
+                (groupValue != null &&
+                  groupValue.toLowerCase() === optLabel.toLowerCase());
+              return (
+                <Pressable
+                  key={`${optValue}-${i}`}
+                  disabled={disable}
+                  onPress={() => onChange(name, optValue)}
+                  style={{
+                    flex: 1,
+                    minHeight: 52,
+                    marginLeft: i === 0 ? 0 : 12,
+                    paddingVertical: 14,
+                    paddingHorizontal: 16,
+                    borderRadius: 10,
+                    borderWidth: selected ? 1.5 : 1,
+                    borderColor: selected ? KycTheme.primary : '#D1D5DB',
+                    backgroundColor: selected ? 'rgba(16,49,46,0.04)' : '#FFFFFF',
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                  }}>
+                  <View
+                    style={{
+                      width: 20,
+                      height: 20,
+                      borderRadius: 10,
+                      borderWidth: 2,
+                      borderColor: selected ? KycTheme.primary : '#9CA3AF',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      marginRight: 10,
+                    }}>
+                    {selected ? (
+                      <View
+                        style={{
+                          width: 10,
+                          height: 10,
+                          borderRadius: 5,
+                          backgroundColor: KycTheme.primary,
+                        }}
+                      />
+                    ) : null}
+                  </View>
+                  <Text
+                    style={{
+                      flex: 1,
+                      fontSize: 15,
+                      fontWeight: selected ? '600' : '500',
+                      color: disable ? 'rgba(29,27,32,0.38)' : KycTheme.textPrimary,
+                    }}>
+                    {optLabel}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+      );
+    }
+
     return (
       <View>
         <Label text={displayName} mandatory={mandatory} />
@@ -1747,6 +2071,36 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
   const buildFile = () => {
     const hasFile = value != null && isPickedFile(value);
     const pendingEncrypted = isPdfEncrypted && encryptedPdfFile != null;
+    const showSelected = hasFile || pendingEncrypted;
+    const pickFile = async () => {
+      try {
+        const allowed =
+          fileType != null && fileType.length > 0
+            ? fileType.map(ft => toStr(ft != null && typeof ft === 'object' ? ft.value : ft))
+            : null;
+        const picked = await pickAnyFile({allowedExtensions: allowed});
+        if (picked != null) {
+          await handleFileSelection(picked);
+        }
+      } catch (e) {
+        debugPrint(`[FormField] file pick failed: ${e}`);
+        const msg = e instanceof Error ? e.message : 'Could not open file picker';
+        setFileError(msg);
+        Fluttertoast.showToast({msg: 'Could not pick file. Please try again.', gravity: 'TOP'});
+      }
+    };
+    const boxStyle = {
+      minHeight: 120,
+      paddingVertical: 20,
+      paddingHorizontal: 12,
+      borderWidth: 1.5,
+      borderStyle: 'dashed' as const,
+      borderColor: fileError != null ? MaterialColors.red : KycTheme.border,
+      borderRadius: KycTheme.radiusMd,
+      backgroundColor: '#FAFBFC',
+      alignItems: 'center' as const,
+      justifyContent: 'center' as const,
+    };
     return (
       <View>
         <Label text={displayName} mandatory={mandatory} />
@@ -1763,58 +2117,29 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
         ) : null}
         {isSignatureField && showInlineSignaturePad ? (
           buildInlineSignaturePad()
+        ) : showSelected ? (
+          <View style={boxStyle}>
+            {hasFile ? (
+              renderSelectedFileActions(value as PickedFile)
+            ) : (
+              <View style={{alignItems: 'center', width: '100%'}}>
+                {renderSelectedFileActions(encryptedPdfFile!)}
+                <Text style={{fontSize: 13, fontWeight: '600', color: MaterialColors.orangeShade800}}>
+                  Password protected PDF
+                </Text>
+              </View>
+            )}
+          </View>
         ) : (
           <Pressable
-            disabled={disable || isVerifyingPdf || hasFile || pendingEncrypted}
-            onPress={async () => {
-              try {
-                const allowed =
-                  fileType != null && fileType.length > 0
-                    ? fileType.map(ft => toStr(ft != null && typeof ft === 'object' ? ft.value : ft))
-                    : null;
-                const picked = await pickAnyFile({allowedExtensions: allowed});
-                if (picked != null) {
-                  await handleFileSelection(picked);
-                }
-              } catch (e) {
-                debugPrint(`[FormField] file pick failed: ${e}`);
-                const msg = e instanceof Error ? e.message : 'Could not open file picker';
-                setFileError(msg);
-                Fluttertoast.showToast({msg: 'Could not pick file. Please try again.', gravity: 'TOP'});
-              }
-            }}
-            style={{
-              minHeight: 120,
-              paddingVertical: 20,
-              paddingHorizontal: 12,
-              borderWidth: 1.5,
-              borderStyle: 'dashed',
-              borderColor: fileError != null ? MaterialColors.red : KycTheme.border,
-              borderRadius: KycTheme.radiusMd,
-              backgroundColor: '#FAFBFC',
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}>
-            {isVerifyingPdf && !pendingEncrypted ? (
+            disabled={disable || isVerifyingPdf}
+            onPress={disable || isVerifyingPdf ? undefined : pickFile}
+            style={boxStyle}>
+            {isVerifyingPdf ? (
               <View style={{alignItems: 'center'}}>
                 <ActivityIndicator size="small" color={KycTheme.primary} />
                 <View style={{height: 12}} />
                 <Text style={{color: KycTheme.textPrimary}}>Checking PDF...</Text>
-              </View>
-            ) : hasFile ? (
-              <View style={{alignItems: 'center'}}>
-                <SelectedFilePreview file={value as PickedFile} />
-                <View style={{height: 8}} />
-                <TextButton label="Remove" paddingHorizontal={12} paddingVertical={10} onPress={removeSelectedOrPendingFile} />
-              </View>
-            ) : pendingEncrypted ? (
-              <View style={{alignItems: 'center'}}>
-                <SelectedFilePreview file={encryptedPdfFile!} />
-                <View style={{height: 8}} />
-                <Text style={{fontSize: 13, fontWeight: '600', color: MaterialColors.orangeShade800}}>
-                  Password protected PDF
-                </Text>
-                <TextButton label="Remove" paddingHorizontal={12} paddingVertical={10} onPress={removeSelectedOrPendingFile} />
               </View>
             ) : (
               <View style={{alignItems: 'center'}}>
@@ -1963,9 +2288,32 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
       case 'password':
         field = buildPassword();
         break;
-      case 'select':
-        field = buildSelect();
+      case 'select': {
+        // F&O / Add Nominee: web uses Yes/No cards, even if API type is select.
+        const opts = values ?? [];
+        const looksYesNo =
+          opts.length === 2 &&
+          opts.every(o => {
+            const s =
+              o != null && typeof o === 'object' && !Array.isArray(o)
+                ? toStr((o as AnyMap).label ?? (o as AnyMap).value ?? '')
+                : toStr(o);
+            const t = s.toLowerCase().trim();
+            return t === 'yes' || t === 'no' || t === 'y' || t === 'n';
+          });
+        const isFno =
+          nameLc.includes('activate_fno') ||
+          nameLc.includes('fno') ||
+          displayLc.includes('f&o') ||
+          displayLc.includes('f & o') ||
+          displayLc.includes('fno');
+        const isAddNominee =
+          nameLc === 'add_nominee' ||
+          nameLc.includes('add_nominee') ||
+          (displayLc.includes('add') && displayLc.includes('nominee'));
+        field = looksYesNo && (isFno || isAddNominee) ? buildRadio() : buildSelect();
         break;
+      }
       case 'date':
         field = buildDate();
         break;
@@ -2012,6 +2360,39 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
           onResult={onDdMmYyyyPicked}
         />
       ) : null}
+      <Modal
+        visible={imagePreviewUri != null}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={() => setImagePreviewUri(null)}>
+        <View style={{flex: 1, backgroundColor: 'rgba(0,0,0,0.92)'}}>
+          <View
+            style={{
+              paddingTop: Platform.OS === 'ios' ? 54 : 24,
+              paddingHorizontal: 8,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'flex-end',
+            }}>
+            <Pressable
+              onPress={() => setImagePreviewUri(null)}
+              hitSlop={8}
+              style={{width: 48, height: 48, alignItems: 'center', justifyContent: 'center'}}>
+              <MaterialIcon name="close" size={28} color="#FFFFFF" />
+            </Pressable>
+          </View>
+          <Pressable style={{flex: 1, alignItems: 'center', justifyContent: 'center'}} onPress={() => setImagePreviewUri(null)}>
+            {imagePreviewUri != null ? (
+              <Image
+                source={{uri: imagePreviewUri}}
+                style={{width: '100%', height: '100%'}}
+                resizeMode="contain"
+              />
+            ) : null}
+          </Pressable>
+        </View>
+      </Modal>
     </View>
   );
 }

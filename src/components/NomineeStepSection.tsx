@@ -13,7 +13,7 @@ import {
 import {MaterialIcon} from './MaterialIcon';
 import {KycCheckbox} from './MaterialButtons';
 
-const _maxNomineesHint = 'You can add maximum of 10 nominees';
+const _maxNomineesHint = 'Add up to 3 nominees and allocate percentage.';
 
 /** Web-parity nominee step chrome: dashed Add/Remove nominee + optional add-more buttons. */
 function DashedActionCard({onTap, children}: {onTap: () => void; children: React.ReactNode}) {

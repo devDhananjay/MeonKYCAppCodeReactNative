@@ -27,6 +27,7 @@ import {
   clearNomineeSyncProtectedEditableOverrides,
   isAdditionalNomineeAddCheckbox,
   isAdditionalNomineeKycStep,
+  isAddNomineeSelectedYes,
   isExtraNomineeDropdownVisible,
   isNomineeExtendedUiStep,
   isNomineeKycStep,
@@ -42,6 +43,8 @@ import {
   seedBpWealthPersonalDetailsPepAndTaxDefaultsNo,
   shouldRunNomineeRealtimeUiSync,
   syncAdditionalNomineeStepSideEffects,
+  applyNomineeWebPercentageSplit,
+  syncNomineeFatherNameAutofill,
   syncNomineePercentageSideEffects,
   validateAdditionalNomineePercentageTotal,
   validateFieldWithConditions,
@@ -123,8 +126,38 @@ export class ConditionalFormNotifier extends ChangeNotifier {
     const {fieldsWithAuth} = options;
     const replaceFormData = options.replaceFormData ?? false;
     if (replaceFormData) {
+      // Keep identity fields across steps so nominee Yes can autofill father's name (web parity).
+      const preserveKeys = [
+        'aadhar_fathername',
+        'aadhaar_fathername',
+        'aadhar_father_name',
+        'aadhaar_father_name',
+        'fathers_name',
+        'father_name',
+        'father',
+        'fathername',
+        'mothers_name',
+        'mother_name',
+        'mother',
+        'mothername',
+        'nominee1_name',
+        'nominee_1_name',
+        'pan_number',
+        'temp_pan_no',
+        'pan_no',
+        'email',
+        'email_id',
+        'mobile_number',
+        'mobile',
+        'phone',
+      ];
+      const preserved: AnyMap = {};
+      for (const key of preserveKeys) {
+        const v = this.formData[key];
+        if (v != null && toStr(v).trim().length > 0) preserved[key] = v;
+      }
       clearLockedPriorNomineeAllocatedPercent();
-      this.formData = {};
+      this.formData = preserved;
       this.errors = {};
       this.validationToastMessage = null;
       this.fieldVisibility = {};
@@ -447,6 +480,38 @@ export class ConditionalFormNotifier extends ChangeNotifier {
       stepFields: this._fields,
     });
 
+    // Web parity: Relation = Father / Add Nominee = Yes → autofill name from fathers_name.
+    const nameLc = name.toLowerCase();
+    if (
+      isNomineeKycStep(stepPos, stepLbl) &&
+      (nameLc.includes('relation') || name === kAddNomineeField)
+    ) {
+      const isFather =
+        nameLc.includes('relation') && toStr(processedValue).toLowerCase().includes('father');
+      const isAddYes = name === kAddNomineeField && isAddNomineeSelectedYes(this.formData);
+      if (isFather || isAddYes) {
+        syncNomineeFatherNameAutofill({
+          formData: this.formData,
+          fields: this._fields,
+          fieldsWithAuth: this._fieldsWithAuthSnapshot,
+          position: stepPos,
+          pageLabel: stepLbl,
+          forceFromRelation: isFather,
+        });
+      }
+    }
+
+    // Web: Add 2 → 50/50; Add 3 → 50/25/25; uncheck → collapse split.
+    if (
+      isNomineeKycStep(stepPos, stepLbl) &&
+      (name === kAddSecondNomineeField || name === kAddThirdNomineeField || name === kAddNomineeField)
+    ) {
+      applyNomineeWebPercentageSplit({
+        formData: this.formData,
+        fields: this._fields,
+      });
+    }
+
     if (validateWith != null && validateWith.length > 0 && value !== this.formData[validateWith]) {
       // Get displayName from the validateWith field if available, otherwise format the key
       let label = validateWith.replace(/_/g, ' ');
@@ -568,6 +633,7 @@ export class ConditionalFormNotifier extends ChangeNotifier {
       company,
       position: position ?? this._stepPos(),
       pageLabel: pageLabel ?? this._stepLbl(),
+      fieldsWithAuth: this._fieldsWithAuthSnapshot,
     });
   }
 

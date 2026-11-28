@@ -11,12 +11,15 @@ import {isPickedFile} from '../types/pickedFile';
 import {
   bpWealthPersonalDetailsPoliticallyExposedField,
   bpWealthPersonalDetailsStep,
+  buildFieldValueIndex,
   evaluateConditionalFlow,
   getVisibleFields,
   isCheckboxCheckedValue,
   isNomineeSameAsMyAddressCheckbox,
   isTaxResidencyOutsideIndiaField,
   kycFieldVisibleForFormStep,
+  looksLikePrepopulateSourceKey,
+  parsePrepopulateSourceFieldName,
 } from './conditionalFlow';
 import {dartTryParseDateTime, parseKycDateValue, validateDobAgainstFieldBounds} from './kycDateUtils';
 
@@ -378,13 +381,13 @@ export function isNomineeOptOutConsentField(name: string): boolean {
   return name.toLowerCase() === kNomineeOptOutTermsField;
 }
 
-/** `add_2_nominee` / `add_4_nominee` etc. - web styles these as "+ Add Nominee (optional)". */
+/**
+ * Extra-slot dashed "+ Add Nominee" chrome.
+ * Main step `add_2_nominee` / `add_3_nominee` stay normal checkboxes (1FC web parity).
+ * Additional-nominee steps (4–10) still use the dashed button.
+ */
 export function isNomineeStyledAddCheckboxField(name: string): boolean {
-  return (
-    name === kAddSecondNomineeField ||
-    name === kAddThirdNomineeField ||
-    isAdditionalNomineeAddCheckbox(name)
-  );
+  return isAdditionalNomineeAddCheckbox(name);
 }
 
 /** No / Yes both allowed from CTA; percentage gate runs on validate when Yes. */
@@ -1809,46 +1812,128 @@ function _applyNominee3BlockWhenShareFull(opts: {
   if (n3 != null) delete formData[n3];
 }
 
-/** `add_2` / `add_3` checkboxes only after nominee 1 % entered; tier 3 off when 1+2 = 100%. */
+/**
+ * Web screenshot fields only (name / relation / %).
+ * Hide DOB, address, proof, pan, email, mobile until product needs them.
+ */
+function _isNomineeWebCoreDetailField(name: string, displayName?: string | null): boolean {
+  const n = name.toLowerCase();
+  const d = (displayName ?? '').toLowerCase();
+  if (
+    n.includes('dob') ||
+    n.includes('date_of_birth') ||
+    n.includes('address') ||
+    n.includes('city') ||
+    n.includes('state') ||
+    n.includes('pincode') ||
+    n.includes('pin_code') ||
+    n.includes('proof') ||
+    n.includes('pan') ||
+    n.includes('aadhar') ||
+    n.includes('aadhaar') ||
+    n.includes('guardian') ||
+    n.includes('email') ||
+    n.includes('mobile') ||
+    n.includes('phone') ||
+    n.includes('otp') ||
+    n.includes('same_as')
+  ) {
+    return false;
+  }
+  if (n.includes('percentage') || n.includes('percent') || n.endsWith('_share') || d.includes('percentage')) {
+    return true;
+  }
+  if (n.includes('relation') || d.includes('relation') || d.includes('is your')) {
+    return true;
+  }
+  if (n.includes('name') || d.includes('name')) {
+    if (n.includes('father') || n.includes('mother')) return false;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 1FC web: Yes → only nominee1 core + Add 2.
+ * Add 2 checked → nominee2 core + Add Third.
+ * Add Third checked → nominee3 core.
+ * Everything else (address/guardian/DOB/…) stays hidden.
+ */
 function _applyNomineeAddButtonsVisibility(opts: {
   formData: AnyMap;
   fields: Fields;
   runtimeFieldVisibility: Record<string, boolean>;
 }): void {
   const {formData, fields, runtimeFieldVisibility} = opts;
-  const n1Entered = _nominee1PercentageEntered(formData, fields);
-  const n1Name = _nomineePercentageFieldForSlot(fields, 1);
-  const n1 = n1Name != null ? _parseNomineePercentageValue(formData[n1Name]) ?? 0 : 0.0;
-  const sum12 = _nomineeSumSlots1And2(formData, fields);
-  const add2Checked = isCheckboxCheckedValue(formData[kAddSecondNomineeField]);
+  if (fields == null) return;
 
-  const n2Entered = _nomineeSlotPercentageEntered(formData, fields, 2);
-  const showAdd2 = n1Entered && !_nomineeShareSumAtLeast100(n1);
-  const showAdd3 = n1Entered && add2Checked && n2Entered && !_nomineeShareSumAtLeast100(sum12);
+  const add2Checked = isCheckboxCheckedValue(formData[kAddSecondNomineeField]);
   const add3Checked = isCheckboxCheckedValue(formData[kAddThirdNomineeField]);
 
-  if (_findFieldDefByName(fields, kAddSecondNomineeField) != null) {
-    runtimeFieldVisibility[kAddSecondNomineeField] = showAdd2;
-    if (!showAdd2) {
-      formData[kAddSecondNomineeField] = false;
-      _setNomineeTier2FieldsVisible(fields, runtimeFieldVisibility, false);
-    } else {
-      _setNomineeTier2FieldsVisible(fields, runtimeFieldVisibility, add2Checked);
-    }
+  if (!add2Checked && isCheckboxCheckedValue(formData[kAddThirdNomineeField])) {
+    formData[kAddThirdNomineeField] = false;
   }
 
-  if (_findFieldDefByName(fields, kAddThirdNomineeField) != null) {
-    runtimeFieldVisibility[kAddThirdNomineeField] = showAdd3;
-    if (!showAdd3) {
-      formData[kAddThirdNomineeField] = false;
-      _applyNominee3BlockWhenShareFull({formData, fields, runtimeFieldVisibility});
-    } else if (_nomineeTier3Blocked(formData, fields)) {
-      _applyNominee3BlockWhenShareFull({formData, fields, runtimeFieldVisibility});
-    } else {
-      _setNomineeTier3FieldsVisible(fields, runtimeFieldVisibility, add3Checked);
+  for (const f of fields) {
+    if (!isMap(f)) continue;
+    const name = f.name == null ? '' : toStr(f.name);
+    if (name.length === 0) continue;
+    const dn = f.displayName == null ? null : toStr(f.displayName);
+
+    if (isNomineeAddNomineeDropdownField(name)) {
+      runtimeFieldVisibility[name] = true;
+      continue;
     }
-  } else if (_nomineeTier3Blocked(formData, fields)) {
-    _applyNominee3BlockWhenShareFull({formData, fields, runtimeFieldVisibility});
+    if (isNomineeOptOutConsentField(name) || isNomineeBackendOnlyField(name)) {
+      runtimeFieldVisibility[name] = false;
+      continue;
+    }
+    if (name === kAddSecondNomineeField) {
+      runtimeFieldVisibility[name] = true;
+      continue;
+    }
+    if (name === kAddThirdNomineeField) {
+      runtimeFieldVisibility[name] = add2Checked;
+      continue;
+    }
+    if (name === kExtraNomineeField || isNomineeAddMoreDropdownField(name)) {
+      runtimeFieldVisibility[name] = false;
+      continue;
+    }
+    if (
+      name === kTotalNomineePercentageField ||
+      name === kTotalNomineePercentage2Field ||
+      name === kRemainNomineePercentField ||
+      name === kRemainNomineePercent2Field
+    ) {
+      runtimeFieldVisibility[name] = false;
+      continue;
+    }
+
+    const slot = nomineeSlotFromFieldName(name);
+    const core = _isNomineeWebCoreDetailField(name, dn);
+
+    if (slot === 1) {
+      runtimeFieldVisibility[name] = core;
+      continue;
+    }
+    if (slot === 2) {
+      runtimeFieldVisibility[name] = add2Checked && core;
+      continue;
+    }
+    if (slot === 3) {
+      runtimeFieldVisibility[name] = add3Checked && core;
+      continue;
+    }
+
+    // Bare "Relation with Nominee" (no slot digit) → nominee 1 on web.
+    if (core && (name.toLowerCase().includes('relation') || (dn ?? '').toLowerCase().includes('relation'))) {
+      runtimeFieldVisibility[name] = true;
+      continue;
+    }
+
+    // Hide non-core / unscoped fields (address, guardian, DOB, …).
+    runtimeFieldVisibility[name] = false;
   }
 }
 
@@ -2000,6 +2085,272 @@ export function syncExtraNomineeSubmitPayload(opts: {
   data[kExtraNomineeField] = '';
 }
 
+const _kFatherNameSourceKeys = [
+  'aadhar_fathername',
+  'aadhaar_fathername',
+  'aadhar_father_name',
+  'aadhaar_father_name',
+  'fathers_name',
+  'father_name',
+  'father',
+  'fathername',
+  'fatherName',
+] as const;
+
+/** Resolve applicant father's name from form / get-context / DigiLocker aadhar_fathername. */
+export function resolveApplicantFatherName(opts: {
+  formData: AnyMap;
+  fields?: Fields;
+  fieldsWithAuth?: any;
+}): string {
+  const {formData, fields, fieldsWithAuth} = opts;
+  for (const key of _kFatherNameSourceKeys) {
+    const v = formData[key];
+    if (v != null && toStr(v).trim().length > 0 && !looksLikePrepopulateSourceKey(toStr(v))) {
+      return toStr(v).trim();
+    }
+  }
+  const index = buildFieldValueIndex({formData, stepFields: fields, fieldsWithAuth});
+  for (const key of _kFatherNameSourceKeys) {
+    const v = index[key];
+    if (v != null && v.trim().length > 0 && !looksLikePrepopulateSourceKey(v)) {
+      return v.trim();
+    }
+  }
+  // Case-insensitive scan (aadhar_fathername, fathers_name, …).
+  for (const [k, v] of Object.entries(index)) {
+    const kl = k.toLowerCase().replace(/[\s_-]+/g, '');
+    if (
+      (kl.includes('fathername') || kl === 'father' || kl === 'fathersname') &&
+      v.trim().length > 0 &&
+      !looksLikePrepopulateSourceKey(v)
+    ) {
+      return v.trim();
+    }
+  }
+  return '';
+}
+
+/** Prefer API `value` on nominee1_name (e.g. "Rajesh Singh"), then aadhar_fathername lookup. */
+export function resolveNominee1NameFromField(opts: {
+  nameField: AnyMap;
+  formData: AnyMap;
+  fields?: Fields;
+  fieldsWithAuth?: any;
+}): string {
+  const {nameField, formData, fields, fieldsWithAuth} = opts;
+  const own = nameField.value;
+  if (
+    typeof own === 'string' &&
+    own.trim().length > 0 &&
+    !looksLikePrepopulateSourceKey(own)
+  ) {
+    return own.trim();
+  }
+  const pvSource = parsePrepopulateSourceFieldName(nameField.prepopulateValue);
+  if (pvSource != null) {
+    const fromForm = formData[pvSource];
+    if (
+      fromForm != null &&
+      toStr(fromForm).trim().length > 0 &&
+      !looksLikePrepopulateSourceKey(toStr(fromForm))
+    ) {
+      return toStr(fromForm).trim();
+    }
+    const index = buildFieldValueIndex({formData, stepFields: fields, fieldsWithAuth});
+    const fromIndex = index[pvSource] ?? index[pvSource.toLowerCase()];
+    if (
+      fromIndex != null &&
+      fromIndex.trim().length > 0 &&
+      !looksLikePrepopulateSourceKey(fromIndex)
+    ) {
+      return fromIndex.trim();
+    }
+  }
+  return resolveApplicantFatherName({formData, fields, fieldsWithAuth});
+}
+
+function _isNomineeSlot1NameField(name: string, displayName?: string | null): boolean {
+  if (nomineeSlotFromFieldName(name) !== 1) return false;
+  const n = name.toLowerCase();
+  const d = (displayName ?? '').toLowerCase();
+  if (n.includes('father') || n.includes('mother') || n.includes('guardian')) return false;
+  if (n.includes('percentage') || n.includes('percent') || n.includes('share')) return false;
+  if (n.includes('relation') || n.includes('mobile') || n.includes('email') || n.includes('dob')) {
+    return false;
+  }
+  if (n.includes('pan') || n.includes('aadhar') || n.includes('aadhaar') || n.includes('proof')) {
+    return false;
+  }
+  if (n.includes('name') || d.includes('name')) return true;
+  return false;
+}
+
+function _isNomineeSlot1RelationField(name: string, displayName?: string | null): boolean {
+  const n = name.toLowerCase();
+  const d = (displayName ?? '').toLowerCase();
+  if (!(n.includes('relation') || d.includes('relation'))) return false;
+  const slot = nomineeSlotFromFieldName(name);
+  if (slot != null && slot !== 1) return false;
+  if (
+    n.includes('nominee2') ||
+    n.includes('nominee_2') ||
+    n.includes('nominee3') ||
+    n.includes('nominee_3')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function _pickFatherRelationOption(values: any[] | null | undefined): string | null {
+  if (values == null || values.length === 0) return 'Father';
+  for (const o of values) {
+    const s =
+      o != null && typeof o === 'object' && !Array.isArray(o)
+        ? toStr((o as AnyMap).value ?? (o as AnyMap).label ?? '')
+        : toStr(o);
+    if (s.toLowerCase().trim() === 'father') return s;
+  }
+  for (const o of values) {
+    const s =
+      o != null && typeof o === 'object' && !Array.isArray(o)
+        ? toStr((o as AnyMap).value ?? (o as AnyMap).label ?? '')
+        : toStr(o);
+    if (s.toLowerCase().includes('father')) return s;
+  }
+  return 'Father';
+}
+
+/**
+ * Web parity (1FC nominee details): on Add Nominee = Yes, autofill
+ * Nominee1 Name from father's name + Relation = Father (when empty).
+ */
+export function syncNomineeFatherNameAutofill(opts: {
+  formData: AnyMap;
+  fields: Fields;
+  fieldsWithAuth?: any;
+  position?: string | null;
+  pageLabel?: string | null;
+  /** When relation just became Father, always try name fill even if already Yes. */
+  forceFromRelation?: boolean;
+}): boolean {
+  const {formData, fields, fieldsWithAuth, position, pageLabel, forceFromRelation} = opts;
+  if (!isNomineeKycStep(position, pageLabel)) return false;
+  if (!_addNomineeSelectedYes(formData) && !forceFromRelation) return false;
+  if (fields == null) return false;
+
+  let changed = false;
+  let nameField: AnyMap | null = null;
+  let relationField: AnyMap | null = null;
+
+  for (const f of fields) {
+    if (!isMap(f)) continue;
+    const name = f.name == null ? '' : toStr(f.name);
+    if (name.length === 0) continue;
+    const dn = f.displayName == null ? null : toStr(f.displayName);
+    if (nameField == null && _isNomineeSlot1NameField(name, dn)) nameField = f;
+    if (relationField == null && _isNomineeSlot1RelationField(name, dn)) relationField = f;
+  }
+
+  if (nameField != null) {
+    const n = toStr(nameField.name);
+    const cur = formData[n];
+    const empty = cur == null || toStr(cur).trim().length === 0;
+    if (empty) {
+      // API: value "Rajesh Singh" + prepopulateValue aadhar_fathername
+      const seeded = resolveNominee1NameFromField({
+        nameField,
+        formData,
+        fields,
+        fieldsWithAuth,
+      });
+      if (seeded.length === 0) {
+        debugPrint('[Nominee] father autofill skipped — no value/aadhar_fathername');
+        return false;
+      }
+      formData[n] = seeded;
+      changed = true;
+      debugPrint(`[Nominee] autofilled ${n} <- "${seeded}" (value/aadhar_fathername)`);
+    }
+  } else {
+    const fatherName = resolveApplicantFatherName({formData, fields, fieldsWithAuth});
+    if (fatherName.length === 0) {
+      debugPrint('[Nominee] father autofill skipped — no nominee1_name field / father source');
+      return false;
+    }
+  }
+
+  if (relationField != null) {
+    const n = toStr(relationField.name);
+    const cur = formData[n];
+    const empty = cur == null || toStr(cur).trim().length === 0;
+    if (empty) {
+      const pick = _pickFatherRelationOption(
+        Array.isArray(relationField.values) ? relationField.values : null,
+      );
+      if (pick != null && pick.length > 0) {
+        formData[n] = pick;
+        changed = true;
+        debugPrint(`[Nominee] autofilled ${n} <- "${pick}"`);
+      }
+    }
+  }
+
+  // Default single-nominee share when empty (web: 100). Add 2/3 re-split only on checkbox toggle.
+  const pctName = _nomineePercentageFieldForSlot(fields, 1);
+  if (
+    pctName != null &&
+    !isCheckboxCheckedValue(formData[kAddSecondNomineeField]) &&
+    (formData[pctName] == null || toStr(formData[pctName]).trim().length === 0)
+  ) {
+    formData[pctName] = '100';
+    changed = true;
+  }
+
+  return changed;
+}
+
+/**
+ * 1FC web % split when opening nominee slots:
+ * - 1 nominee → 100
+ * - Add 2 → 50 / 50
+ * - Add 3 → 50 / 25 / 25 (first stays 50)
+ */
+export function applyNomineeWebPercentageSplit(opts: {
+  formData: AnyMap;
+  fields: Fields;
+}): void {
+  const {formData, fields} = opts;
+  if (fields == null) return;
+  if (!_addNomineeSelectedYes(formData)) return;
+
+  const n1 = _nomineePercentageFieldForSlot(fields, 1);
+  const n2 = _nomineePercentageFieldForSlot(fields, 2);
+  const n3 = _nomineePercentageFieldForSlot(fields, 3);
+  const add2 = isCheckboxCheckedValue(formData[kAddSecondNomineeField]);
+  const add3 = add2 && isCheckboxCheckedValue(formData[kAddThirdNomineeField]);
+
+  if (!add2) {
+    if (n1 != null) formData[n1] = '100';
+    if (n2 != null) formData[n2] = '';
+    if (n3 != null) formData[n3] = '';
+    debugPrint('[Nominee] % split → 100 (1 nominee)');
+    return;
+  }
+  if (!add3) {
+    if (n1 != null) formData[n1] = '50';
+    if (n2 != null) formData[n2] = '50';
+    if (n3 != null) formData[n3] = '';
+    debugPrint('[Nominee] % split → 50/50 (2 nominees)');
+    return;
+  }
+  if (n1 != null) formData[n1] = '50';
+  if (n2 != null) formData[n2] = '25';
+  if (n3 != null) formData[n3] = '25';
+  debugPrint('[Nominee] % split → 50/25/25 (3 nominees)');
+}
+
 /** Runs on every nominee % change - updates visibility from live form values (call last). */
 export function syncNomineePercentageSideEffects(opts: {
   formData: AnyMap;
@@ -2009,9 +2360,18 @@ export function syncNomineePercentageSideEffects(opts: {
   company?: string | null;
   position?: string | null;
   pageLabel?: string | null;
+  fieldsWithAuth?: any;
 }): void {
-  const {formData, fieldEditable, fields, runtimeFieldVisibility, company, position, pageLabel} =
-    opts;
+  const {
+    formData,
+    fieldEditable,
+    fields,
+    runtimeFieldVisibility,
+    company,
+    position,
+    pageLabel,
+    fieldsWithAuth,
+  } = opts;
   if (!isNomineeKycStep(position, pageLabel)) return;
 
   _applyNomineeOptOutTermsVisibility({
@@ -2040,6 +2400,15 @@ export function syncNomineePercentageSideEffects(opts: {
     }
     return;
   }
+
+  // Web: Yes → Nominee1 Name = father's name, Relation = Father, % = 100.
+  syncNomineeFatherNameAutofill({
+    formData,
+    fields,
+    fieldsWithAuth,
+    position,
+    pageLabel,
+  });
 
   _applyNomineeAddButtonsVisibility({formData, fields, runtimeFieldVisibility});
 

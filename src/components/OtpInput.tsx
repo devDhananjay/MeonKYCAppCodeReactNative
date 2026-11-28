@@ -1,4 +1,4 @@
-import React, {useRef, useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {Platform, TextInput, TextInputKeyPressEvent, View} from 'react-native';
 import {KycTheme} from '../theme/kycTheme';
 
@@ -6,33 +6,45 @@ interface OtpInputProps {
   length?: number;
   onComplete?: (value: string) => void;
   onChanged?: (value: string) => void;
+  /** External SMS / autofill code — fills all boxes when set. */
+  autofillCode?: string | null;
 }
 
 /** Single OTP input field (used for mobile_otp to prevent overflow) */
-export function OtpInput({length = 4, onComplete, onChanged}: OtpInputProps) {
+export function OtpInput({length = 4, onComplete, onChanged, autofillCode}: OtpInputProps) {
   const [text, setText] = useState('');
   const [focused, setFocused] = useState(false);
 
-  const onChangeText = (value: string) => {
+  const applyDigits = (value: string) => {
     const digits = value.replace(/[^0-9]/g, '');
     const next = digits.length > length ? digits.substring(0, length) : digits;
     setText(next);
     onChanged?.(next);
-    // Removed minimum length condition - onComplete fires whenever there's any input
-    if (next.length > 0) {
+    if (next.length >= length) {
+      onComplete?.(next);
+    } else if (next.length > 0) {
       onComplete?.(next);
     }
   };
 
+  useEffect(() => {
+    if (autofillCode == null || autofillCode.length === 0) return;
+    applyDigits(autofillCode);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autofillCode]);
+
   return (
     <TextInput
       value={text}
-      onChangeText={onChangeText}
+      onChangeText={applyDigits}
       keyboardType="number-pad"
       textAlign="center"
       maxLength={length}
       placeholder="Enter OTP"
       placeholderTextColor={KycTheme.textSecondary}
+      autoComplete="sms-otp"
+      textContentType="oneTimeCode"
+      importantForAutofill="yes"
       onFocus={() => setFocused(true)}
       onBlur={() => setFocused(false)}
       style={{
@@ -52,11 +64,12 @@ export function OtpInput({length = 4, onComplete, onChanged}: OtpInputProps) {
 }
 
 /** Six separate OTP boxes (used for email_otp per Figma) */
-export function OtpInputSixBoxes({length = 4, onComplete, onChanged}: OtpInputProps) {
+export function OtpInputSixBoxes({length = 4, onComplete, onChanged, autofillCode}: OtpInputProps) {
   const [values, setValues] = useState<string[]>(() => Array.from({length}, () => ''));
   const valuesRef = useRef<string[]>(values);
   const inputs = useRef<Array<{focus: () => void} | null>>([]);
   const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
+  const lastAutofillRef = useRef<string | null>(null);
 
   const commit = (next: string[]) => {
     valuesRef.current = next;
@@ -76,6 +89,24 @@ export function OtpInputSixBoxes({length = 4, onComplete, onChanged}: OtpInputPr
     }
   };
 
+  const fillFromCode = (raw: string) => {
+    const digits = raw.replace(/[^0-9]/g, '').substring(0, length);
+    if (digits.length === 0) return;
+    const next = Array.from({length}, (_, i) => digits[i] ?? '');
+    commit(next);
+    notifyChange(next);
+    const focusAt = Math.min(digits.length, length) - 1;
+    if (focusAt >= 0) inputs.current[focusAt]?.focus();
+  };
+
+  useEffect(() => {
+    if (autofillCode == null || autofillCode.length === 0) return;
+    if (lastAutofillRef.current === autofillCode) return;
+    lastAutofillRef.current = autofillCode;
+    fillFromCode(autofillCode);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autofillCode]);
+
   const onChange = (index: number, raw: string) => {
     let v = raw.replace(/[^0-9]/g, '');
     const next = [...valuesRef.current];
@@ -83,7 +114,7 @@ export function OtpInputSixBoxes({length = 4, onComplete, onChanged}: OtpInputPr
       const digits = v;
       if (digits.length > 0) {
         for (let i = 0; i < length && index + i < length && i < digits.length; i++) {
-          next[index + i] = digits[i];
+          next[index + i] = digits[i]!;
         }
         const lastIndex = Math.min(Math.max(index + digits.length - 1, 0), length - 1);
         commit(next);
@@ -91,7 +122,7 @@ export function OtpInputSixBoxes({length = 4, onComplete, onChanged}: OtpInputPr
         notifyChange(next);
         return;
       }
-      v = v[v.length - 1];
+      v = v[v.length - 1]!;
     }
     next[index] = v;
     commit(next);
@@ -104,7 +135,7 @@ export function OtpInputSixBoxes({length = 4, onComplete, onChanged}: OtpInputPr
   const onKeyPress = (i: number, e: TextInputKeyPressEvent) => {
     if (e.nativeEvent.key !== 'Backspace') return;
     const cur = valuesRef.current;
-    if (cur[i].length === 0 && i > 0) {
+    if (cur[i]!.length === 0 && i > 0) {
       const next = [...cur];
       next[i - 1] = '';
       commit(next);
@@ -112,7 +143,7 @@ export function OtpInputSixBoxes({length = 4, onComplete, onChanged}: OtpInputPr
       notifyChange(next);
       return;
     }
-    if (cur[i].length > 0) {
+    if (cur[i]!.length > 0) {
       const next = [...cur];
       next[i] = '';
       commit(next);
@@ -141,7 +172,11 @@ export function OtpInputSixBoxes({length = 4, onComplete, onChanged}: OtpInputPr
             onBlur={() => setFocusedIndex(prev => (prev === i ? null : prev))}
             keyboardType="number-pad"
             textAlign="center"
-            maxLength={1}
+            // First box accepts full SMS autofill / paste; others stay single-digit.
+            maxLength={i === 0 ? length : 1}
+            autoComplete={i === 0 ? 'sms-otp' : 'off'}
+            textContentType={i === 0 ? 'oneTimeCode' : 'none'}
+            importantForAutofill={i === 0 ? 'yes' : 'no'}
             style={{
               height: 48,
               padding: 0,

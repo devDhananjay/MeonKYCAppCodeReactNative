@@ -11,6 +11,21 @@ export function friendlyApiErrorMessage(
   const text = raw.trim();
   const lower = text.toLowerCase();
 
+  // RN fetch / OkHttp: SSL trust or offline → "TypeError: Network request failed"
+  if (
+    lower.includes('network request failed') ||
+    lower.includes('failed to connect') ||
+    lower.includes('unable to resolve host') ||
+    lower.includes('connection reset') ||
+    lower.includes('sslhandshakeexception') ||
+    lower.includes('certpathvalidatorexception')
+  ) {
+    return 'Unable to reach the server. Check your internet connection and tap Try Again.';
+  }
+  if (lower.includes('timeout') || lower.includes('timed out')) {
+    return 'The request took too long. Please check your connection and try again.';
+  }
+
   if (lower.includes('<!doctype') || lower.includes('<html') || lower.includes('<body')) {
     return defaultForStatus(statusCode);
   }

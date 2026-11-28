@@ -6,6 +6,7 @@ import AppToast from './src/components/AppToast';
 import {AppConnectivityGate} from './src/components/AppConnectivityGate';
 import {AppNavigator} from './src/navigation/AppNavigator';
 import {ConnectivityProvider, useConnectivityRead} from './src/services/connectivityController';
+import {EnvConfig} from './src/config/env';
 import {StorageService} from './src/services/storageService';
 import {AppStoreProvider} from './src/store/appStore';
 import {debugPrint} from './src/utils/debug';
@@ -42,6 +43,10 @@ export default function App() {
     let cancelled = false;
     void (async () => {
       await StorageService.resetOnFreshInstall();
+      await StorageService.clearAuthIfEnvRouteChanged(
+        EnvConfig.companyName,
+        EnvConfig.workflowName,
+      );
       debugPrint(`hastoken : ${await StorageService.hasAccessToken()}`);
       try {
         getApp(); // Firebase default app (initialised natively).

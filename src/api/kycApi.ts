@@ -76,7 +76,8 @@ export const KycAPI = {
   },
 
   /**
-   * Web `setOtpAPI` — used on some templates; STOCKART mobile Send OTP uses kyc_post instead.
+   * Web `setOtpAPI` — kept for templates that expose it.
+   * Mobile Send OTP / Resend use Flutter paths (`get-user` / `/api/resend-otp`), not this.
    */
   sendOtp(opts: {
     otpFieldValue: string;
@@ -94,17 +95,17 @@ export const KycAPI = {
   },
 
   /**
-   * Web Resend: `POST /resend_otp/{company}/{workflow}/{position}{step}`
+   * Flutter Meon-KYC-BP Resend: `POST /api/resend-otp/{position}{page.id}` e.g. mobile_otp2.
+   * (Not the web `/resend_otp/{company}/{workflow}/...` route — that 500s on live.)
    */
   resendOtpWeb(
-    company: string,
-    workflowName: string,
+    _company: string,
+    _workflowName: string,
     positionWithStep: string,
     payload: Record<string, any> = {},
   ): Promise<HttpResponse> {
-    const c = encodeComponent(company);
-    const w = encodeComponent(workflowName);
-    return ApiClient.post(`/resend_otp/${c}/${w}/${positionWithStep}`, {
+    const segment = encodeComponent(positionWithStep);
+    return ApiClient.post(`/api/resend-otp/${segment}`, {
       body: payload,
       headers: {'Content-Type': 'application/json; charset=utf-8'},
     });

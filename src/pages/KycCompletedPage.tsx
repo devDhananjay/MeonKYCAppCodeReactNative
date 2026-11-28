@@ -3,6 +3,7 @@ import {StatusBar, Text, View} from 'react-native';
 import {KycLayout} from '../components/KycLayout';
 import {MaterialIcon} from '../components/MaterialIcon';
 import {ElevatedButton} from '../components/MaterialButtons';
+import {EnvConfig} from '../config/env';
 import {goTo} from '../navigation/router';
 import {StorageService} from '../services/storageService';
 import {useAppStore} from '../store/appStore';
@@ -55,8 +56,8 @@ export function KycCompletedPage({company: widgetCompany, workflowName: widgetWo
         toStrOrNull(data?.workflow_id) ?? toStrOrNull(data?.id) ?? toStrOrNull(userDetails.workflow_id);
     }
 
-    const company = store.company ?? 'STOCKART';
-    const workflowName = store.workflowName ?? 'individual_uat';
+    const company = store.company ?? EnvConfig.companyName;
+    const workflowName = store.workflowName ?? EnvConfig.workflowName;
 
     debugPrint(
       `[KycCompletedPage] Stepper data - company: ${company}, workflowName: ${workflowName}, workflowId: ${workflowId}, position: ${currentPosition}`,

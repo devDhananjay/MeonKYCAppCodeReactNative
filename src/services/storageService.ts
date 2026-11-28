@@ -19,6 +19,8 @@ const KEY_MESSAGE = 'message';
 const KEY_USER_STEP = 'userStep';
 const KEY_USER_DATA = 'user_data';
 const KEY_HAS_RUN_BEFORE = 'has_run_before';
+/** Last EnvConfig company/workflow — clear auth when these change. */
+const KEY_LAST_ENV_ROUTE = 'last_env_company_workflow';
 
 const SECURE_KEYS = [
   KEY_ACCESS_TOKEN,
@@ -129,6 +131,26 @@ export const StorageService = {
       await secureDeleteAll();
       await AsyncStorage.setItem(KEY_HAS_RUN_BEFORE, 'true');
     }
+  },
+
+  /**
+   * When EnvConfig company/workflow changes (e.g. STOCKART → onefc), wipe
+   * leftover JWT/session so get-context / cookies do not target the old tenant.
+   */
+  async clearAuthIfEnvRouteChanged(company: string, workflow: string): Promise<void> {
+    const next = `${company.trim().toLowerCase()}/${workflow.trim().toLowerCase()}`;
+    const prev = await AsyncStorage.getItem(KEY_LAST_ENV_ROUTE);
+    if (prev === next) return;
+    if (prev != null && prev.length > 0) {
+      debugPrint(`[Storage] env route changed ${prev} → ${next}; clearing auth`);
+      await StorageService.clearAuthTokens();
+      await Promise.all([
+        secureDelete(KEY_MESSAGE),
+        secureDelete(KEY_USER_STEP),
+        secureDelete(KEY_USER_DATA),
+      ]);
+    }
+    await AsyncStorage.setItem(KEY_LAST_ENV_ROUTE, next);
   },
 
   async getAccessToken(): Promise<string | null> {

@@ -45,7 +45,12 @@ import {
   handleTapOutsideForDateInputs,
 } from '../components/FormFieldWidget';
 import {AadharImagePreview} from '../components/AadharImagePreview';
-import {PanCardShell} from '../components/PanCardDummy';
+import {PanConfirmCard, PanFormCard} from '../components/PanConfirmCard';
+import {AadhaarAddressConfirmCard} from '../components/AadhaarAddressConfirmCard';
+import {
+  getAndroidSimPhoneNumbers,
+  requestAndroidPhoneNumberHint,
+} from '../native/phoneHint';
 import {OtpResendControls} from '../components/OtpVerifySection';
 import {ExpansionTile} from '../components/ExpansionTile';
 import {BpWealthTariffPdfPreviewDialog} from '../components/BpWealthTariffPdfPreviewDialog';
@@ -259,16 +264,26 @@ function createFields() {
     panExportUiEpoch: 0,
     /** Guarantees UI shows export-data values even if coalesce/seed fights formData. */
     panExportDisplayOverride: null as Record<string, string> | null,
+    /** Web-style Confirm PAN: false = review card; true = editable inputs after "No, Edit PAN". */
+    panConfirmEditMode: false,
+    /** DigiLocker / KRA address confirm: false = UIDAI card; true = field list after "No, Edit". */
+    digilockerConfirmEditMode: false,
+    addressConfirmEditMode: false,
     termsAccepted: true, // Terms & Conditions checkbox (mobile step) — auto-selected
     showTermsError: false, // Show validation message under T&C checkbox
     /** Mobile step: auto-tick Terms & Conditions once per visit. */
     mobileTermsAutoSelectedStepKey: null as string | null,
+    /** Android: one-shot SIM auto-fill + Phone Number Hint on login. */
+    mobilePhoneHintStepKey: null as string | null,
+    mobilePhoneHintBusy: false,
     /** Nominee landing: ensure No + opt-out checkbox ticked once per visit. */
     nomineeLandingDefaultsStepKey: null as string | null,
     /** `nominee_percentage` step: auto-fill shares to 100% once per visit. */
     nomineePercentageDefaultsStepKey: null as string | null,
     showMobileError: false, // Show error below mobile input when invalid on submit
     googleSignInLoading: false,
+    /** Next email-step continue must send isgooglesignin=yes + googlesigninmail. */
+    googleSignInSubmitPending: false,
     /** One fetch of `/api/user-details` per DigiLocker step visit (fresh Aadhaar photo URL). */
     digilockerUserDetailsFetchStarted: false,
     /** One-shot guard: if we already attempted SSO for this widget instance, don't retry on rebuild. */
@@ -996,6 +1011,11 @@ export function HomePage(props: Props) {
   }
 
   function isInternalWorkflowRedirectUrl(redirectUrl: string): boolean {
+    // `/onefc/inapp_kyc?reversepennydrop=meon` looks like the workflow path but is an
+    // RPD handoff — must open WebView. Treating it as "internal" left an empty form
+    // (get-context fields=0, position blank) after "redirect on render diverge".
+    if (isRpdRedirectUrl(redirectUrl)) return false;
+
     const lower = redirectUrl.toLowerCase();
     const internalWorkflowPath = `/${widget.company.toLowerCase()}/${widget.workflowName.toLowerCase()}`;
     if (
@@ -1286,6 +1306,14 @@ export function HomePage(props: Props) {
             const nextRedirectUrl = toStr(refreshed.url);
             const refreshedMsg = toStrOrNull(refreshed.msg) ?? msg;
             if (isInternalWorkflowRedirectUrl(nextRedirectUrl)) {
+              // Safety: RPD query on workflow URL must never leave a blank in-app form.
+              if (isRpdRedirectUrl(nextRedirectUrl)) {
+                let rpdUrl = forceHttpsForRpd(buildRedirectFinalUrl(nextRedirectUrl));
+                const rpdTitle = deriveWebViewTitle(refreshedMsg, rpdUrl);
+                debugPrint(`[HomePage] Internal URL is RPD — opening WebView: ${rpdUrl}`);
+                await openWebViewWithTransitionLoader(rpdUrl, rpdTitle);
+                return;
+              }
               debugPrint('[HomePage] Refreshed redirect is still internal workflow URL - staying in app flow');
               return;
             }
@@ -1337,13 +1365,15 @@ export function HomePage(props: Props) {
 
     const pathLower = uri.path.toLowerCase();
     const queryLower = uri.query.toLowerCase();
+    const hostLower = uri.host.toLowerCase();
     const isRpd =
       pathLower.includes('reverse_pennydrop') ||
       pathLower.includes('reversepennydrop') ||
       pathLower.includes('meon_reverse_pennydrop') ||
       queryLower.includes('reverse_pennydrop') ||
       queryLower.includes('reversepennydrop') ||
-      queryLower.includes('meon_reverse_pennydrop');
+      queryLower.includes('meon_reverse_pennydrop') ||
+      hostLower.includes('rpd.meon');
 
     if (isRpd && uri.scheme.toLowerCase() === 'http') {
       // Uri.replace(scheme: 'https')
@@ -1414,7 +1444,8 @@ export function HomePage(props: Props) {
       } else if (
         path.includes('reverse_pennydrop') ||
         path.includes('reversepennydrop') ||
-        query.includes('reverse_pennydrop')
+        query.includes('reverse_pennydrop') ||
+        query.includes('reversepennydrop')
       ) {
         module = 'Bank Verification';
       } else if (path.includes('account_aggregator') || query.includes('account_aggregator')) {
@@ -2069,12 +2100,20 @@ export function HomePage(props: Props) {
     rerender();
   }
 
-  /** PAN capture (`detailspan`), PAN verify (`pan`), and KRA details (`kradetails`): **DD/MM/YYYY**. */
+  /** PAN capture (`detailspan`), PAN verify (`pan`/`pan10`), and KRA details (`kradetails`): **DD/MM/YYYY**. */
   function usesDdMmYyyyPanDateStep(position: string | null | undefined, pageLabel: string | null | undefined): boolean {
     if (CF.isKraDetailsStep(position, pageLabel)) return true;
     const p = (position ?? '').toLowerCase();
     const l = (pageLabel ?? '').toLowerCase();
-    return p === 'pan' || l === 'pan' || p.startsWith('detailspan') || l.startsWith('detailspan');
+    if (p.startsWith('detailspan') || l.startsWith('detailspan')) return true;
+    if (p.startsWith('pan_upload') || l.startsWith('pan_upload')) return false;
+    // Match pan / pan10 / pan_verify (not pan_upload).
+    return (
+      p === 'pan' ||
+      l === 'pan' ||
+      (p.startsWith('pan') && !p.includes('upload')) ||
+      (l.startsWith('pan') && !l.includes('upload'))
+    );
   }
 
   /** Primary submit text: strip trailing arrows/chevrons from API `buttonName` (avoids double-arrow UI). */
@@ -2134,6 +2173,16 @@ export function HomePage(props: Props) {
       validationType: toStrOrNull(def.validation),
       validateWith: toStrOrNull(def.validateWith),
     });
+    // Web: Yes → Nominee1 Name = father's name, Relation = Father.
+    if (opts.yes) {
+      FV.syncNomineeFatherNameAutofill({
+        formData: formNotifier.formData,
+        fields: opts.fieldList,
+        fieldsWithAuth: store.fieldsWithAuth,
+        position: opts.position,
+        pageLabel: opts.pageLabel,
+      });
+    }
     if (mounted()) rerender();
   }
 
@@ -2175,14 +2224,17 @@ export function HomePage(props: Props) {
     }
 
     if (addingNominee) {
-      rows.push(<NomineeStepSection.maxNomineesHint key="nominee-max-hint" />);
+      // Same fields as web only: nominee1_* → add_2_nominee → nominee2_* → add_3 → nominee3_*.
+      // No dashed "+ Add" chrome / extra hints — API checkboxes + inputs as-is.
       for (const raw of opts.visibleFieldsForDisplay) {
         if (!isMap(raw)) continue;
         const fieldMap: AnyMap = {...raw};
         const name = toStrOrNull(fieldMap.name) ?? '';
         if (!NomineeStepSection.isNomineeFormContentField(name)) continue;
 
+        // Additional-nominee steps (4–10) still use dashed "+ Add" chrome.
         if (
+          FV.isAdditionalNomineeKycStep(position, pageLabel) &&
           NomineeStepSection.shouldRenderStyledAddCheckbox({
             name,
             formData: formNotifier.formData,
@@ -2204,7 +2256,11 @@ export function HomePage(props: Props) {
           continue;
         }
 
-        if (FV.isNomineeStyledAddCheckboxField(name) && CF.isCheckboxCheckedValue(formNotifier.formData[name])) {
+        if (
+          FV.isAdditionalNomineeKycStep(position, pageLabel) &&
+          FV.isNomineeStyledAddCheckboxField(name) &&
+          CF.isCheckboxCheckedValue(formNotifier.formData[name])
+        ) {
           continue;
         }
 
@@ -2290,7 +2346,12 @@ export function HomePage(props: Props) {
 
     const editableFields = formNotifier.editableFieldsList;
     const disableFromConditionalFlow = editableFields.some(e => isMap(e) && e.name === name);
-    const disableOnFetchedDataReview = CF.fetchedDataReviewFieldReadOnly(position, pageLabel, field);
+    // After address-confirm "No, Edit", allow changing fields (web parity).
+    const disableOnFetchedDataReview =
+      isAddressConfirmStep(position, pageLabel) &&
+      (h.addressConfirmEditMode || h.digilockerConfirmEditMode)
+        ? false
+        : CF.fetchedDataReviewFieldReadOnly(position, pageLabel, field);
     const isKraContinueChoice = CF.isKraDetailsStep(position, pageLabel) && CF.kraDetailsContinueWithKraChoiceField(field);
     const disable = !isKraContinueChoice && (disableFromConditionalFlow || disableOnFetchedDataReview);
 
@@ -2315,12 +2376,29 @@ export function HomePage(props: Props) {
       lowerName === 'full_name' ||
       lowerName.includes('father');
 
+    // PAN web card only (never KRA/DigiLocker — those use UIDAI address card).
+    const isPanWebStep =
+      (isPanKycStep(position, pageLabel) || KD.isDetailspanKycStep(position, pageLabel)) &&
+      !CF.isKraDetailsStep(position, pageLabel) &&
+      !CF.isDigilockerStep(position, pageLabel);
+    const isFetchedReviewTight =
+      CF.isDigilockerStep(position, pageLabel) || CF.isKraDetailsStep(position, pageLabel);
+    const rowPadBottom = isSegmentsCb
+      ? 10
+      : isFileFieldRow
+        ? 0
+        : isPanWebStep
+          ? 16
+          : isFetchedReviewTight
+            ? 10
+            : 14;
     return (
       <View
         style={{
-          paddingBottom: isSegmentsCb ? 10 : isFileFieldRow ? 0 : 24,
+          paddingBottom: rowPadBottom,
           alignItems: 'stretch',
-          flex: isFileFieldRow ? 1 : undefined,
+          // Never flex-grow file rows outside upload grid — stretches gaps / kills scroll.
+          flex: undefined,
         }}>
         <FormFieldWidget
           key={isPanExportField ? `${name}|pe${h.panExportUiEpoch}` : name}
@@ -2331,6 +2409,7 @@ export function HomePage(props: Props) {
           size={field.size}
           mandatory={field.mandatory === true}
           validation={field.validation}
+          appearance={isPanWebStep ? 'panWeb' : 'default'}
           popupAfterSubmit={activeFields?.popupAfterSubmit as any[] | null | undefined}
           value={
             h.panExportDisplayOverride != null && name in h.panExportDisplayOverride
@@ -2463,6 +2542,19 @@ export function HomePage(props: Props) {
           disable={disable}
           apiFieldMeta={field}
           useDdMmYyyyDateDisplay={usesDdMmYyyyPanDateStep(position, pageLabel)}
+          onFieldFocus={
+            Platform.OS === 'android' &&
+            pageLabel === 'mobile' &&
+            (name === 'mobile' || name === 'phone' || name === 'mobile_number')
+              ? () => {
+                  if (loginMobileAlreadyFilled()) return;
+                  void maybeAutofillAndroidLoginMobile({
+                    openHintIfEmpty: true,
+                    forceHint: true,
+                  });
+                }
+              : null
+          }
         />
         {isEmailStep && isEmailField ? (
           <>
@@ -3049,8 +3141,24 @@ export function HomePage(props: Props) {
     }
   }
 
+  /**
+   * PAN capture/verify UI only — NOT KRA/DigiLocker.
+   * (usesDdMmYyyyPanDateStep also returns true for kradetails for date format only.)
+   */
   function isPanKycStep(position: string | null | undefined, pageLabel: string | null | undefined): boolean {
-    return usesDdMmYyyyPanDateStep(position, pageLabel);
+    if (CF.isKraDetailsStep(position, pageLabel) || CF.isDigilockerStep(position, pageLabel)) {
+      return false;
+    }
+    const p = (position ?? '').toLowerCase();
+    const l = (pageLabel ?? '').toLowerCase();
+    if (p.startsWith('detailspan') || l.startsWith('detailspan')) return true;
+    if (p.startsWith('pan_upload') || l.startsWith('pan_upload')) return false;
+    return (
+      p === 'pan' ||
+      l === 'pan' ||
+      (p.startsWith('pan') && !p.includes('upload')) ||
+      (l.startsWith('pan') && !l.includes('upload'))
+    );
   }
 
   /** `kyc-post-v2` body: prefer API `msg` / `message` as returned (e.g. PAN step). */
@@ -3694,11 +3802,27 @@ export function HomePage(props: Props) {
         const selectDependency = toStr(data.select__dependency ?? 'Self').trim();
         const branchReferenceCode = toStr(data.branch_reference_code ?? '');
         const panNumber1 = toStr(data.pan_number1 ?? '');
+        const googleMail =
+          toStr(data.googlesigninmail ?? formNotifier.formData.googlesigninmail ?? h.persistedEmailForOtp ?? '')
+            .trim() || resolvedEmail;
+        const fromGoogleSignIn =
+          h.googleSignInSubmitPending ||
+          toStr(data.isgooglesignin ?? formNotifier.formData.isgooglesignin)
+            .trim()
+            .toLowerCase() === 'yes';
         for (const k of Object.keys(data)) delete data[k];
         data.email = resolvedEmail;
         data.select__dependency = selectDependency.length === 0 ? 'Self' : selectDependency;
         data.branch_reference_code = branchReferenceCode;
         data.pan_number1 = panNumber1;
+        if (fromGoogleSignIn && googleMail.length > 0) {
+          data.isgooglesignin = 'yes';
+          data.googlesigninmail = googleMail;
+          h.googleSignInSubmitPending = false;
+          debugPrint(
+            `[HomePage] Email continue (Google): isgooglesignin=yes googlesigninmail=${googleMail}`,
+          );
+        }
       }
 
       // OTP verify: only send the OTP value — companion Edit fields (change_mobile / change_email)
@@ -4276,6 +4400,200 @@ export function HomePage(props: Props) {
       formNotifier.formData.date_of_birth ??
       '';
     return toStr(raw).trim();
+  }
+
+  function readFormPanName(): string {
+    const raw =
+      formNotifier.formData.name ??
+      formNotifier.formData.full_name ??
+      formNotifier.formData.pan_name ??
+      '';
+    return toStr(raw).trim();
+  }
+
+  function formatPanConfirmDobDisplay(raw: string): string {
+    const s = raw.trim();
+    if (s.length === 0) return '';
+    const fromOverride = h.panExportDisplayOverride;
+    if (fromOverride != null) {
+      for (const [k, v] of Object.entries(fromOverride)) {
+        const kl = k.toLowerCase();
+        if ((kl.includes('dob') || kl.includes('birth')) && toStr(v).trim().length > 0) {
+          return toStr(v).trim().replace(/\//g, '-');
+        }
+      }
+    }
+    const ddMm = KD.tryFormatKycDateValueAsDdMmYyyy(s);
+    if (ddMm != null && ddMm.length > 0) return ddMm.replace(/\//g, '-');
+    return s.replace(/\//g, '-');
+  }
+
+  /** Ready for web-style Confirm PAN card (PAN + DOB + Name filled). */
+  function canShowPanConfirmReview(
+    position: string | null | undefined,
+    pageLabel: string | null | undefined,
+  ): boolean {
+    if (!isPanKycStep(position, pageLabel) && !KD.isDetailspanKycStep(position, pageLabel)) {
+      return false;
+    }
+    if (h.panConfirmEditMode) return false;
+    const pan = readFormPanNumber();
+    const dob = readFormPanDob();
+    const name = readFormPanName();
+    return isValidIndianPan(pan) && dob.length > 0 && name.length > 0;
+  }
+
+  function isUsableAddressText(v: string): boolean {
+    const s = v.trim();
+    if (s.length < 6) return false;
+    if (CF.looksLikePrepopulateSourceKey(s)) return false;
+    // Reject bare keys / tiny tokens.
+    if (/^[a-z0-9_]+$/i.test(s) && s.length < 24) return false;
+    return true;
+  }
+
+  function readDigilockerAddress(): string {
+    const keys = [
+      'aadhar_address',
+      'aadhaar_address',
+      'address',
+      'permanent_address',
+      'residential_address',
+      'user_address',
+      'correspondence_address',
+      'address_line1',
+      'address_line_1',
+      'full_address',
+      'care_of',
+    ];
+    const pick = (src: AnyMap | null | undefined, k: string): string => {
+      if (src == null) return '';
+      const v = toStr(src[k] ?? '').trim();
+      return isUsableAddressText(v) ? v : '';
+    };
+
+    for (const k of keys) {
+      const v = pick(formNotifier.formData as AnyMap, k);
+      if (v.length > 0) return v;
+    }
+    const ud = CF.userDetailsDataMap(store.userDetails);
+    if (ud != null) {
+      for (const k of keys) {
+        const v = pick(ud, k);
+        if (v.length > 0) return v;
+      }
+    }
+
+    // Any DigiLocker field whose name/label mentions address.
+    const fields = (getActiveFields(store)?.fields as any[] | null | undefined) ?? [];
+    let best = '';
+    for (const f of fields) {
+      if (!isMap(f)) continue;
+      const n = (toStrOrNull(f.name) ?? '').toLowerCase();
+      const d = (toStrOrNull(f.displayName) ?? '').toLowerCase();
+      if (n.includes('image') || n.includes('photo')) continue;
+      if (!(n.includes('address') || d.includes('address') || n === 'care_of' || n.includes('add'))) continue;
+      const name = toStrOrNull(f.name) ?? '';
+      const candidates = [
+        toStr(formNotifier.formData[name] ?? '').trim(),
+        toStr(f.value ?? '').trim(),
+        h.panExportDisplayOverride != null ? toStr(h.panExportDisplayOverride[name] ?? '').trim() : '',
+      ];
+      for (const c of candidates) {
+        if (isUsableAddressText(c) && c.length > best.length) best = c;
+      }
+    }
+    if (best.length > 0) return best;
+
+    // Compose from line1 + city/state/pin if split across fields.
+    const parts: string[] = [];
+    for (const k of [
+      'address_line1',
+      'address_line_1',
+      'address1',
+      'aadhar_dist',
+      'aadhar_city',
+      'city',
+      'state',
+      'aadhar_state',
+      'pincode',
+      'pin_code',
+      'aadhar_pincode',
+    ]) {
+      const v = toStr(formNotifier.formData[k] ?? ud?.[k] ?? '').trim();
+      if (isUsableAddressText(v) || /^\d{6}$/.test(v)) {
+        if (!parts.includes(v)) parts.push(v);
+      }
+    }
+    const composed = parts.join(' ').trim();
+    if (isUsableAddressText(composed)) return composed;
+
+    // Last resort: longest plain-text DigiLocker field (usually the address blob).
+    let longest = '';
+    for (const f of fields) {
+      if (!isMap(f)) continue;
+      const n = (toStrOrNull(f.name) ?? '').toLowerCase();
+      const t = (toStrOrNull(f.type) ?? '').toLowerCase();
+      if (n.includes('image') || n.includes('photo') || n.includes('otp')) continue;
+      if (t === 'file' || t === 'checkbox' || t === 'button' || t === 'hidden') continue;
+      const name = toStrOrNull(f.name) ?? '';
+      const v = toStr(formNotifier.formData[name] ?? f.value ?? '').trim();
+      if (!isUsableAddressText(v)) continue;
+      // Prefer lines that look like postal addresses (digits / state-ish length).
+      if (v.length > longest.length) longest = v;
+    }
+    return longest.length >= 12 ? longest : '';
+  }
+
+  /** Web: DigiLocker OR KRA (`kradetails`) — UIDAI "Confirm your address" card. */
+  function isAddressConfirmStep(
+    position: string | null | undefined,
+    pageLabel: string | null | undefined,
+  ): boolean {
+    return CF.isDigilockerStep(position, pageLabel) || CF.isKraDetailsStep(position, pageLabel);
+  }
+
+  function canShowDigilockerAddressConfirm(
+    position: string | null | undefined,
+    pageLabel: string | null | undefined,
+  ): boolean {
+    if (!isAddressConfirmStep(position, pageLabel)) return false;
+    if (h.addressConfirmEditMode || h.digilockerConfirmEditMode) return false;
+    const addr = readDigilockerAddress();
+    if (addr.length > 0) {
+      debugPrint(
+        `[AddressConfirm-UI] Showing UIDAI address card position=${position} label=${pageLabel} len=${addr.length}`,
+      );
+      return true;
+    }
+    debugPrint(
+      `[AddressConfirm-UI] skipped — no address position=${position} label=${pageLabel}`,
+    );
+    return false;
+  }
+
+  /** KRA Yes/No field for "continue with KRA" — used by Yes Confirm / No Edit. */
+  function findKraContinueChoiceField(): AnyMap | null {
+    const fields = (getActiveFields(store)?.fields as any[] | null | undefined) ?? [];
+    for (const f of fields) {
+      if (!isMap(f)) continue;
+      if (CF.kraDetailsContinueWithKraChoiceField(f)) return f;
+    }
+    return null;
+  }
+
+  function applyKraContinueChoice(yes: boolean): void {
+    const field = findKraContinueChoiceField();
+    if (field == null) return;
+    const name = toStrOrNull(field.name);
+    if (name == null || name.length === 0) return;
+    const values = field.values as any[] | null | undefined;
+    const pick = FV.resolveKycYesNoOptionValue(values, yes ? 'Yes' : 'No');
+    formNotifier.handleChange(name, pick, {
+      type: toStrOrNull(field.type) ?? 'select',
+      validationType: toStrOrNull(field.validation),
+      validateWith: toStrOrNull(field.validateWith),
+    });
   }
 
   function isValidIndianPan(pan: string): boolean {
@@ -4982,7 +5300,10 @@ export function HomePage(props: Props) {
       formValue = '';
     }
     // Never show prepopulate source mappings / key names in inputs.
-    if (Array.isArray(formValue) || isMap(formValue)) {
+    // Keep uploaded files (PickedFile is an object → isMap would wrongly wipe it).
+    if (isPickedFile(formValue)) {
+      // keep selected income proof / file upload
+    } else if (Array.isArray(formValue) || isMap(formValue)) {
       formValue = null;
     } else if (
       typeof formValue === 'string' &&
@@ -4992,7 +5313,9 @@ export function HomePage(props: Props) {
     ) {
       formValue = null;
     }
-    if (Array.isArray(fieldValue) || isMap(fieldValue)) {
+    if (isPickedFile(fieldValue)) {
+      // keep
+    } else if (Array.isArray(fieldValue) || isMap(fieldValue)) {
       fieldValue = null;
     } else if (
       typeof fieldValue === 'string' &&
@@ -5807,8 +6130,18 @@ export function HomePage(props: Props) {
           });
         });
       }
+      // Android: single SIM number → auto-fill; then open Phone Number Hint once.
+      if (Platform.OS === 'android' && h.mobilePhoneHintStepKey !== termsKey) {
+        h.mobilePhoneHintStepKey = termsKey;
+        postFrame.push(() => {
+          if (!mounted()) return;
+          if (h.mobilePhoneHintStepKey !== termsKey) return;
+          void maybeAutofillAndroidLoginMobile({openHintIfEmpty: true});
+        });
+      }
     } else if (h.mobileTermsAutoSelectedStepKey != null) {
       h.mobileTermsAutoSelectedStepKey = null;
+      h.mobilePhoneHintStepKey = null;
     }
 
     const isNomineeStepForDefaults = FV.isNomineeKycStep(position, pageLabel);
@@ -6126,7 +6459,7 @@ export function HomePage(props: Props) {
     let aadharImageUrl: string | null = null;
     let hasAadharImage = false;
 
-    const isDigilockerScreen = position === 'digilocker' || pageLabel === 'digilocker';
+    const isDigilockerScreen = CF.isDigilockerStep(position, pageLabel);
     if (isDigilockerScreen) {
       const aadharField =
         visibleFieldsForDisplay.find(f => {
@@ -6170,7 +6503,10 @@ export function HomePage(props: Props) {
     const showGenericSubmit = otpField == null && !isSegmentsScreen;
     const isOnboardingAuth = isOnboardingAuthStep(position, pageLabel);
     const hideOnboardingFooter = kHideOnboardingFormFooter && isOnboardingAuth;
-    const showSecurityFooter = !hideOnboardingFooter;
+    const showSecurityFooter =
+      !hideOnboardingFooter &&
+      !canShowDigilockerAddressConfirm(position, pageLabel) &&
+      !canShowPanConfirmReview(position, pageLabel);
     const isMobileStep = position === 'mobile' || pageLabel === 'mobile';
     const isEmailStep =
       position === 'email' ||
@@ -6247,9 +6583,8 @@ export function HomePage(props: Props) {
               ) : null;
             const aadharBlock = hasAadharImage ? (
               <>
-                <View style={{height: 8}} />
                 <AadharImagePreview base64={aadharImageBase64} url={aadharImageUrl} />
-                <View style={{height: 16}} />
+                <View style={{height: 12}} />
               </>
             ) : null;
 
@@ -6326,13 +6661,33 @@ export function HomePage(props: Props) {
               );
             }
 
+            // KRA / DigiLocker address confirm MUST run before PAN card — kradetails
+            // used to be mis-classified as pan and got the lavender PanFormCard.
+            if (canShowDigilockerAddressConfirm(position, pageLabel)) {
+              return <AadhaarAddressConfirmCard address={readDigilockerAddress()} />;
+            }
+
+            if (panStepCard && canShowPanConfirmReview(position, pageLabel)) {
+              return (
+                <>
+                  {panFeedback}
+                  <PanConfirmCard
+                    rows={[
+                      {label: 'Permanent Account Number', value: readFormPanNumber()},
+                      {label: 'Date of Birth', value: formatPanConfirmDobDisplay(readFormPanDob())},
+                      {label: 'Name', value: readFormPanName().toUpperCase()},
+                    ]}
+                  />
+                </>
+              );
+            }
+
             if (panStepCard) {
               return (
-                <PanCardShell>
+                <>
                   {panFeedback}
-                  {aadharBlock}
-                  {formRows}
-                </PanCardShell>
+                  <PanFormCard>{formRows}</PanFormCard>
+                </>
               );
             }
 
@@ -6444,41 +6799,119 @@ export function HomePage(props: Props) {
             </>
           ) : null}
           {/* Brokerage plan link lives inside SegmentsSelection (Groww list). */}
-          {showGenericSubmit ? <View style={{height: isMobileStep ? 32 : 28}} /> : null}
-          {showGenericSubmit ? (
-            <ElevatedButton
-              fullWidth
-              minHeight={54}
-              paddingVertical={16}
-              paddingHorizontal={20}
-              borderRadius={12}
-              trailingArrow={!submitCtaDisabled}
-              arrowColor={KycTheme.brandAccent}
-              loading={h.submitLoading && !h.ssoInProgress}
-              loadingLabel="Processing..."
-              label={primarySubmitLabel({isMobileStep, isEmailStep, submitButton})}
-              backgroundColor={
-                submitCtaDisabled ? KycTheme.buttonDisabledPurple : KycTheme.primary
-              }
-              disabledBackgroundColor={KycTheme.buttonDisabledPurple}
-              onPress={
-                submitCtaDisabled
-                  ? null
-                  : () => {
-                      debugPrint(`[HomePage] Submit button clicked! isAuth=${isAuth}, position=${position}`);
-                      if (isAuth) {
-                        if (enforceFatcaTaxResidencyNoOnSubmit({position, pageLabel, fieldList})) {
-                          return;
-                        }
-                        void handleCommonSubmit(false);
-                      } else {
-                        void handleSubmit(false);
-                      }
+          {canShowPanConfirmReview(position, pageLabel) ||
+          canShowDigilockerAddressConfirm(position, pageLabel) ? (
+            <>
+              <View style={{height: 24}} />
+              <View style={{flexDirection: 'row', alignItems: 'stretch'}}>
+                <View style={{flex: 1}}>
+                  <OutlinedButton
+                    fullWidth
+                    minHeight={50}
+                    paddingVertical={13}
+                    borderRadius={10}
+                    borderColor={KycTheme.primary}
+                    foregroundColor={KycTheme.primary}
+                    label={
+                      canShowDigilockerAddressConfirm(position, pageLabel) ? 'No, Edit' : 'No, Edit PAN'
                     }
-              }
-            />
+                    onPress={
+                      h.submitLoading
+                        ? null
+                        : () => {
+                            if (canShowDigilockerAddressConfirm(position, pageLabel)) {
+                              // KRA web: "No, Edit" = decline continue-with-KRA + show fields.
+                              if (CF.isKraDetailsStep(position, pageLabel)) {
+                                applyKraContinueChoice(false);
+                              }
+                              h.addressConfirmEditMode = true;
+                              h.digilockerConfirmEditMode = true;
+                            } else {
+                              h.panConfirmEditMode = true;
+                            }
+                            rerender();
+                          }
+                    }
+                  />
+                </View>
+                <View style={{width: 12}} />
+                <View style={{flex: 1}}>
+                  <ElevatedButton
+                    fullWidth
+                    minHeight={50}
+                    paddingVertical={13}
+                    borderRadius={10}
+                    loading={h.submitLoading && !h.ssoInProgress}
+                    loadingLabel="Processing..."
+                    label="Yes, Confirm"
+                    backgroundColor={submitCtaDisabled ? KycTheme.buttonDisabledPurple : KycTheme.primary}
+                    disabledBackgroundColor={KycTheme.buttonDisabledPurple}
+                    onPress={
+                      submitCtaDisabled
+                        ? null
+                        : () => {
+                            if (canShowDigilockerAddressConfirm(position, pageLabel)) {
+                              // KRA web: "Yes, Confirm" = continue with KRA details.
+                              if (CF.isKraDetailsStep(position, pageLabel)) {
+                                applyKraContinueChoice(true);
+                              }
+                              debugPrint(
+                                `[HomePage] Address Yes Confirm position=${position} label=${pageLabel}`,
+                              );
+                            } else {
+                              debugPrint('[HomePage] PAN Yes Confirm clicked');
+                            }
+                            if (isAuth) {
+                              void handleCommonSubmit(false);
+                            } else {
+                              void handleSubmit(false);
+                            }
+                          }
+                    }
+                  />
+                </View>
+              </View>
+            </>
+          ) : showGenericSubmit ? (
+            <>
+              <View style={{height: isMobileStep ? 32 : 28}} />
+              <ElevatedButton
+                fullWidth
+                minHeight={54}
+                paddingVertical={16}
+                paddingHorizontal={20}
+                borderRadius={12}
+                trailingArrow={!submitCtaDisabled}
+                arrowColor={KycTheme.brandAccent}
+                loading={h.submitLoading && !h.ssoInProgress}
+                loadingLabel="Processing..."
+                label={primarySubmitLabel({isMobileStep, isEmailStep, submitButton})}
+                backgroundColor={
+                  submitCtaDisabled ? KycTheme.buttonDisabledPurple : KycTheme.primary
+                }
+                disabledBackgroundColor={KycTheme.buttonDisabledPurple}
+                onPress={
+                  submitCtaDisabled
+                    ? null
+                    : () => {
+                        debugPrint(`[HomePage] Submit button clicked! isAuth=${isAuth}, position=${position}`);
+                        if (isAuth) {
+                          if (enforceFatcaTaxResidencyNoOnSubmit({position, pageLabel, fieldList})) {
+                            return;
+                          }
+                          void handleCommonSubmit(false);
+                        } else {
+                          void handleSubmit(false);
+                        }
+                      }
+                }
+              />
+            </>
           ) : null}
-          {showGenericSubmit && submitButton?.showSubmitAnywayButton === true ? (
+          {!canShowPanConfirmReview(position, pageLabel) &&
+          !canShowDigilockerAddressConfirm(position, pageLabel) &&
+          showGenericSubmit &&
+          submitButton?.showSubmitAnywayButton === true ? (
             <>
               <View style={{height: 16}} />
               <View
@@ -6633,6 +7066,63 @@ export function HomePage(props: Props) {
     formNotifier.handleChange('change_mobile', m, {validationType: 'mobile'});
   }
 
+  /** Login mobile field already has a valid 10-digit value. */
+  function loginMobileAlreadyFilled(): boolean {
+    return resolveMobileDigitsForOtpUi(formNotifier.formData).length === 10;
+  }
+
+  function applyAndroidPhoneDigitsToLogin(digits: string): void {
+    if (digits.length !== 10) return;
+    formNotifier.handleChange('mobile_number', digits, {
+      type: 'text',
+      validationType: 'mobile',
+    });
+    formNotifier.handleChange('phone', digits, {type: 'text', validationType: 'mobile'});
+    formNotifier.handleChange('mobile', digits, {type: 'text', validationType: 'mobile'});
+    if (mounted()) {
+      setState(() => {
+        h.showMobileError = false;
+      });
+    }
+  }
+
+  /**
+   * Android login: single readable SIM number → silent auto-fill;
+   * otherwise open Google Phone Number Hint so user can tap a suggestion.
+   */
+  async function maybeAutofillAndroidLoginMobile(opts?: {
+    openHintIfEmpty?: boolean;
+    forceHint?: boolean;
+  }): Promise<void> {
+    if (Platform.OS !== 'android') return;
+    if (!mounted()) return;
+    if (h.mobilePhoneHintBusy) return;
+    if (!opts?.forceHint && loginMobileAlreadyFilled()) return;
+
+    h.mobilePhoneHintBusy = true;
+    try {
+      if (!opts?.forceHint) {
+        const sims = await getAndroidSimPhoneNumbers();
+        if (!mounted()) return;
+        if (sims.length === 1) {
+          applyAndroidPhoneDigitsToLogin(sims[0]!);
+          return;
+        }
+      }
+
+      if (opts?.openHintIfEmpty === false && !opts?.forceHint) return;
+      if (!opts?.forceHint && loginMobileAlreadyFilled()) return;
+
+      const picked = await requestAndroidPhoneNumberHint();
+      if (!mounted()) return;
+      if (picked != null && picked.length === 10) {
+        applyAndroidPhoneDigitsToLogin(picked);
+      }
+    } finally {
+      h.mobilePhoneHintBusy = false;
+    }
+  }
+
   function resolveEmailForOtpUi(fd: AnyMap): string {
     const keys = ['email', 'email_id', 'emailId'];
     for (const key of keys) {
@@ -6659,8 +7149,9 @@ export function HomePage(props: Props) {
     try {
       GoogleSignin.configure({
         scopes: ['email', 'profile'],
-        // Android: Web client ID is required so Google returns an ID token for Firebase Auth.
-        webClientId: Platform.OS === 'android' ? DefaultFirebaseOptions.googleOAuthWebClientId : undefined,
+        // Web client ID is required so Google returns an ID token for Firebase Auth.
+        webClientId: DefaultFirebaseOptions.googleOAuthWebClientId,
+        iosClientId: DefaultFirebaseOptions.ios.iosClientId || undefined,
       });
       if (Platform.OS === 'android') {
         await GoogleSignin.hasPlayServices();
@@ -6697,11 +7188,26 @@ export function HomePage(props: Props) {
       }
 
       h.persistedEmailForOtp = email;
+      // Backend continue expects these keys with Google email flow.
+      h.googleSignInSubmitPending = true;
+      formNotifier.formData.isgooglesignin = 'yes';
+      formNotifier.formData.googlesigninmail = email;
       applyPersistedEmailToForm();
+      if (mounted()) {
+        setState(() => {
+          h.googleSignInLoading = false;
+        });
+      }
       Fluttertoast.showToast({
         msg: 'Google sign-in successful',
         gravity: 'TOP',
       });
+      // Web/app UX: Google success → autofill email → continue API with Google keys.
+      debugPrint(
+        `[GoogleSignIn] autofilled ${email} — continue with isgooglesignin=yes googlesigninmail=${email}`,
+      );
+      await handleCommonSubmit(false);
+      return;
     } catch (e: any) {
       const code: string | undefined = typeof e?.code === 'string' ? e.code : undefined;
       if (code != null && code.startsWith('auth/')) {
@@ -6727,7 +7233,7 @@ export function HomePage(props: Props) {
         });
       }
     } finally {
-      if (mounted()) {
+      if (mounted() && h.googleSignInLoading) {
         setState(() => {
           h.googleSignInLoading = false;
         });
@@ -7126,9 +7632,9 @@ export function HomePage(props: Props) {
     /** When true, caller handles failure UI (e.g. get-user fallback). */
     silentFail?: boolean;
   }): Promise<{ok: boolean; statusCode: number; body: string}> {
-    // Match web: /resend_otp/{company}/{workflow}/{position}{step}
+    // Flutter parity: POST /api/resend-otp/{position}{page.id} (e.g. mobile_otp2)
     debugPrint(
-      `[HomePage] Resend OTP via /resend_otp/${widget.company}/${widget.workflowName}/${opts.positionSegment} payload=${JSON.stringify(opts.payload)}`,
+      `[HomePage] Resend OTP via /api/resend-otp/${opts.positionSegment} payload=${JSON.stringify(opts.payload)}`,
     );
     const res = await KycAPI.resendOtpWeb(
       widget.company,
@@ -7182,7 +7688,7 @@ export function HomePage(props: Props) {
 
   /**
    * After Change: keep the current OTP session and resend to the new number.
-   * Prefer send-otp / resend_otp; fall back to fresh kyc_post + get-user.
+   * Flutter parity: `/api/resend-otp/{mobile_otp}{id}` then fallback `get-user` (not web kyc_post).
    */
   async function sendMobileOtpAfterNumberChange(
     digits: string,
@@ -7192,49 +7698,14 @@ export function HomePage(props: Props) {
     // Keep current OTP/edit UI on screen while APIs run (no full-screen reload).
     beginSubmitTransition(s);
 
-    // 1) /api/send-otp on live session (same number change / resend path as web).
     if (await StorageService.hasAccessToken()) {
-      const fieldNames = ['change_mobile', 'mobile_number'];
-      for (const fieldName of fieldNames) {
-        debugPrint(`[HomePage] Change mobile — /api/send-otp field=${fieldName} mobile=${digits}`);
-        const otpRes = await KycAPI.sendOtp({
-          otpFieldValue: digits,
-          otpFieldName: fieldName,
-          uniqueKeys: {mobile_number: digits, change_mobile: digits},
-        });
-        debugPrint(
-          `[HomePage] Change send-otp status=${otpRes.statusCode} body=${otpRes.body.substring(0, 240)}`,
-        );
-        let parsed: AnyMap | null = null;
-        try {
-          parsed = decodeJsonMapOrNull(otpRes.body);
-        } catch (_) {
-          parsed = null;
-        }
-        if (otpRes.statusCode >= 200 && otpRes.statusCode < 300 && parsed?.success !== false) {
-          clearSubmitFreeze();
-          return {ok: true};
-        }
-        const msg = apiBodyMessage(parsed, '');
-        // Rate-limit / hard fail — stop early and show server text (don't burn more SMS).
-        if (
-          msg.toLowerCase().includes('limit') ||
-          msg.toLowerCase().includes('try after') ||
-          msg.toLowerCase().includes('too many')
-        ) {
-          clearSubmitFreeze();
-          return {ok: false, message: msg};
-        }
-      }
-
-      // 2) Web resend_otp with updated mobile (still same journey).
       const ctx = isMap(s.fieldsWithAuth) && isMap(s.fieldsWithAuth.context) ? s.fieldsWithAuth.context : null;
       const resendPositionSegment = getResendOtpPositionSegment(ctx, 'mobile_otp');
-      debugPrint(`[HomePage] Change mobile — /resend_otp ${resendPositionSegment}`);
+      debugPrint(`[HomePage] Change mobile — /api/resend-otp/${resendPositionSegment}`);
       const result = await resendOtpByPosition({
         store: s,
         positionSegment: resendPositionSegment,
-        payload: {mobile_number: digits, change_mobile: digits},
+        payload: {},
         failureMessage: 'Failed to send OTP',
         silentFail: true,
       });
@@ -7259,8 +7730,7 @@ export function HomePage(props: Props) {
       }
     }
 
-    // 3) Last resort: fresh journey kyc_post + get-user (pre–2-OTP-fix path).
-    debugPrint('[HomePage] Change mobile — falling back to fresh kyc_post');
+    debugPrint('[HomePage] Change mobile — falling back to get-user (Flutter Send OTP)');
     const recovered = await resendMobileOtpViaGetUser();
     if (recovered.ok) return {ok: true};
     clearSubmitFreeze();
@@ -7271,163 +7741,66 @@ export function HomePage(props: Props) {
   }
 
   /**
-   * After kyc_post has already sent SMS: obtain access_token without a 2nd SMS.
-   * Never clear the journey token then call get-user(mobile) — that restarts OTP.
-   *
-   * Important: journey JWT is NOT a logged-in user. `get-context` with it returns
-   * 404 `{error:"User not found"}`, which used to set errorWithAuth → full-screen
-   * "Something went wrong" before OTP UI. Session upgrade is get-user {} only.
+   * Flutter Send OTP recovery: clear stale session then `POST /api/get-user` with mobile.
+   * Do not use web `kyc_post` — Meon-KYC-BP never does for OTP.
    */
-  async function sessionAfterMobileSmsKycPost(opts: {
-    journeyToken: string;
-    mobileDigits: string;
-    store: AppStore;
-  }): Promise<HttpResponse> {
-    const {journeyToken, mobileDigits, store: s} = opts;
-    await StorageService.setAccessToken(journeyToken);
-    // Drop any stale get-context error from an earlier probe / previous session.
-    s.clearAuthError();
+  async function resendMobileOtpViaGetUser(): Promise<{ok: boolean; message?: string}> {
+    const digits = resolveMobileDigitsForOtpUi(formNotifier.formData);
+    if (digits.length !== 10) {
+      return {ok: false, message: 'Please use Change to enter a valid mobile number'};
+    }
+    debugPrint(`[HomePage] Resend via get-user (Flutter) mobile=${digits}`);
+    h.persistedMobileDigitsForOtp = digits;
+    clearAuthenticatedStepCache();
+    store.clearAuthError();
+    h.isAuthenticated = false;
 
-    // 1) get-user with empty body — session upgrade only (no mobile OTP trigger).
-    debugPrint('[HomePage] post-kyc_post get-user {} (session only)');
+    await KycAPI.clearJourneySession(widget.company, widget.workflowName);
+    await StorageService.clearAuthTokens();
+
     const headers = {'Content-Type': 'application/json'};
-    let res = await KycAPI.submitKyc(widget.company, widget.workflowName, {}, headers);
+    let res = await KycAPI.submitKyc(
+      widget.company,
+      widget.workflowName,
+      {mobile_number: digits},
+      headers,
+    );
+    debugPrint(
+      `[HomePage] get-user resend status=${res.statusCode} body=${res.body.substring(0, 240)}`,
+    );
+    const bodyLower = res.body.toLowerCase();
+    const needsFresh =
+      res.statusCode === 401 ||
+      res.statusCode === 404 ||
+      bodyLower.includes('user not found') ||
+      bodyLower.includes('invalid token') ||
+      bodyLower.includes('unauthorized');
+    if (needsFresh) {
+      await StorageService.clearAuthTokens();
+      res = await KycAPI.submitKyc(
+        widget.company,
+        widget.workflowName,
+        {mobile_number: digits},
+        headers,
+      );
+      debugPrint(
+        `[HomePage] get-user resend retry status=${res.statusCode} body=${res.body.substring(0, 240)}`,
+      );
+    }
+
     let body: AnyMap | null = null;
     try {
       body = decodeJsonMapOrNull(res.body);
     } catch (_) {
       body = null;
     }
-    if (
-      res.statusCode >= 200 &&
-      res.statusCode < 300 &&
-      body?.success === true &&
-      typeof body.access_token === 'string'
-    ) {
-      return res;
-    }
-
-    // 2) Last resort: get-user(mobile) but KEEP journey token (still better than clear+fresh).
-    debugPrint(
-      `[HomePage] post-kyc_post get-user {} failed (${res.statusCode}) — get-user(mobile) with journey kept`,
-    );
-    await StorageService.setAccessToken(journeyToken);
-    s.clearAuthError();
-    return KycAPI.submitKyc(
-      widget.company,
-      widget.workflowName,
-      {mobile_number: mobileDigits},
-      headers,
-    );
-  }
-
-  /** Stale OTP session → kyc_post (1 SMS) + session upgrade (no 2nd SMS). */
-  async function resendMobileOtpViaGetUser(): Promise<{ok: boolean; message?: string}> {
-    const digits = resolveMobileDigitsForOtpUi(formNotifier.formData);
-    if (digits.length !== 10) {
-      return {ok: false, message: 'Please use Change to enter a valid mobile number'};
-    }
-    debugPrint(`[HomePage] Resend via kyc_post + session upgrade mobile=${digits}`);
-    h.persistedMobileDigitsForOtp = digits;
-    clearAuthenticatedStepCache();
-    store.clearAuthError();
-    h.isAuthenticated = false;
-
-    const startJourney = async (): Promise<string | null> => {
-      await KycAPI.clearJourneySession(widget.company, widget.workflowName);
-      const token = await KycAPI.bootstrapJourneyAccessToken(widget.company, widget.workflowName);
-      if (token != null && token.length > 0) {
-        h.isAuthenticated = false;
-      }
-      return token;
-    };
-
-    let journeyToken = await startJourney();
-    if (journeyToken == null) {
-      return {ok: false, message: 'Could not start KYC session. Please try again.'};
-    }
-    await StorageService.setAccessToken(journeyToken);
-
-    const postMobileKyc = () =>
-      KycAPI.submitMobileKycPostWeb({
-        company: widget.company,
-        workflowName: widget.workflowName,
-        mobileNumber: digits,
-        pageStepId: '1',
-      });
-
-    let kycRes = await postMobileKyc();
-    debugPrint(`[HomePage] resend kyc_post status=${kycRes.statusCode} body=${kycRes.body.substring(0, 240)}`);
-    let kycBody: AnyMap | null = null;
-    try {
-      kycBody = decodeJsonMapOrNull(kycRes.body);
-    } catch (_) {
-      kycBody = null;
-    }
-
-    const isKycOk = (body: AnyMap | null, status: number) =>
-      status >= 200 &&
-      status < 300 &&
-      (body?.success === true || toStr(body?.message).toLowerCase() === 'working');
-    const isStaleJourneySession = (body: AnyMap | null) => {
-      if (body == null) return false;
-      const msg = toStr(body.msg ?? body.message).toLowerCase();
-      return (
-        body.success === false &&
-        (msg.includes('session overlap') ||
-          msg.includes('another tab') ||
-          msg.includes('multiple tab') ||
-          msg.includes('session expired') ||
-          msg.includes('log in again') ||
-          msg.includes('login again') ||
-          body.redirect === true)
-      );
-    };
-
-    if (!isKycOk(kycBody, kycRes.statusCode) && isStaleJourneySession(kycBody)) {
-      debugPrint('[HomePage] Stale journey session on resend kyc_post — clear + retry once');
-      h.isAuthenticated = false;
-      journeyToken = await startJourney();
-      if (journeyToken != null && journeyToken.length > 0) {
-        await StorageService.setAccessToken(journeyToken);
-        kycRes = await postMobileKyc();
-        debugPrint(
-          `[HomePage] resend kyc_post retry status=${kycRes.statusCode} body=${kycRes.body.substring(0, 240)}`,
-        );
-        try {
-          kycBody = decodeJsonMapOrNull(kycRes.body);
-        } catch (_) {
-          kycBody = null;
-        }
-      }
-    }
-
-    if (!isKycOk(kycBody, kycRes.statusCode)) {
-      await StorageService.clearAuthTokens();
+    if (!(res.statusCode >= 200 && res.statusCode < 300 && body?.success === true)) {
       return {
         ok: false,
-        message: apiBodyMessage(kycBody, errorMessageFromResponse(kycRes.statusCode, kycRes.body)),
+        message: apiBodyMessage(body, errorMessageFromResponse(res.statusCode, res.body)),
       };
     }
-
-    const sessionRes = await sessionAfterMobileSmsKycPost({
-      journeyToken: journeyToken!,
-      mobileDigits: digits,
-      store,
-    });
-    let body: AnyMap | null = null;
-    try {
-      body = decodeJsonMapOrNull(sessionRes.body);
-    } catch (_) {
-      body = null;
-    }
-    if (!(sessionRes.statusCode >= 200 && sessionRes.statusCode < 300 && body?.success === true)) {
-      return {
-        ok: false,
-        message: apiBodyMessage(body, errorMessageFromResponse(sessionRes.statusCode, sessionRes.body)),
-      };
-    }
-    await handleSubmitResponse(sessionRes, store);
+    await handleSubmitResponse(res, store);
     return {ok: true};
   }
 
@@ -7447,49 +7820,19 @@ export function HomePage(props: Props) {
       h.resendOtpLoading = true;
     });
     try {
-      const digits = resolveMobileDigitsForOtpUi(formNotifier.formData);
-      // 1) Web-parity send-otp (needs live Bearer from current journey)
-      if (digits.length === 10 && (await StorageService.hasAccessToken())) {
-        debugPrint('[HomePage] Mobile Resend — /api/send-otp');
-        const otpRes = await KycAPI.sendOtp({
-          otpFieldValue: digits,
-          otpFieldName: 'mobile_number',
-          uniqueKeys: {mobile_number: digits},
-        });
-        debugPrint(`[HomePage] Resend send-otp status=${otpRes.statusCode} body=${otpRes.body.substring(0, 200)}`);
-        if (otpRes.statusCode >= 200 && otpRes.statusCode < 300) {
-          let ok = true;
-          try {
-            const parsed = decodeJsonMapOrNull(otpRes.body);
-            if (parsed != null && parsed.success === false) ok = false;
-          } catch (_) {}
-          if (ok) {
-            if (mounted()) {
-              setState(() => {
-                h.otpResendTimerEpoch++;
-              });
-              Fluttertoast.showToast({msg: 'OTP sent successfully', gravity: 'TOP'});
-            }
-            return;
-          }
-        }
-      }
-
-      // 2) Web resend_otp/{company}/{workflow}/{mobile_otp}{step}
+      // Flutter Meon-KYC-BP: POST /api/resend-otp/{mobile_otp}{id} body {}
       const ctx = isMap(s.fieldsWithAuth) && isMap(s.fieldsWithAuth.context) ? s.fieldsWithAuth.context : null;
       const resendPositionSegment = getResendOtpPositionSegment(ctx, 'mobile_otp');
-      const payload: AnyMap = digits.length === 10 ? {mobile_number: digits} : {};
       const result = await resendOtpByPosition({
         store: s,
         positionSegment: resendPositionSegment,
-        payload,
+        payload: {},
         failureMessage: 'Failed to resend OTP',
         silentFail: true,
       });
       if (result.ok) return;
 
-      // 3) Last resort: fresh get-user + send-otp
-      debugPrint(`[HomePage] Resend failed (${result.statusCode}) — recovering via get-user + send-otp`);
+      debugPrint(`[HomePage] Resend failed (${result.statusCode}) — recovering via get-user`);
       Fluttertoast.showToast({msg: 'Refreshing OTP…', gravity: 'TOP'});
       const recovered = await resendMobileOtpViaGetUser();
       if (!recovered.ok) {
@@ -7688,6 +8031,7 @@ export function HomePage(props: Props) {
           resendLoading={h.resendOtpLoading}
           useSixBoxes
           otpLength={otpLength}
+          enableSmsAutofill={isMobileOtp}
         />
 
         {/* Figma OTP screens: no Aadhaar note (shown on mobile entry step only). */}
@@ -7746,8 +8090,13 @@ export function HomePage(props: Props) {
           h.termsAccepted = true;
           h.showTermsError = false;
         }
+        if (Platform.OS === 'android' && h.mobilePhoneHintStepKey !== termsKey) {
+          h.mobilePhoneHintStepKey = termsKey;
+          void maybeAutofillAndroidLoginMobile({openHintIfEmpty: true});
+        }
       } else {
         h.mobileTermsAutoSelectedStepKey = null;
+        h.mobilePhoneHintStepKey = null;
       }
       // Drop Change overlay once workflow leaves OTP (or when destination kind no longer matches).
       if (h.otpEditDestination === 'mobile' && !(pos === 'mobile_otp' || pos.startsWith('mobile_otp'))) {
@@ -7962,6 +8311,24 @@ export function HomePage(props: Props) {
         pageTitle,
         activePage: activeFields,
       });
+    }
+
+    // Web parity titles for confirm steps.
+    if (isPanKycStep(rawPosition, rawPageLabel) || KD.isDetailspanKycStep(rawPosition, rawPageLabel)) {
+      pageTitle = 'Confirm PAN Details';
+      pageSubtitle = null;
+    } else if (isAddressConfirmStep(rawPosition, rawPageLabel)) {
+      // Web tab `kradetails` / DigiLocker — "Confirm your address".
+      pageTitle = 'Confirm your address';
+      pageSubtitle = null;
+    } else {
+      if (!isPanKycStep(rawPosition, rawPageLabel) && !KD.isDetailspanKycStep(rawPosition, rawPageLabel)) {
+        if (h.panConfirmEditMode) h.panConfirmEditMode = false;
+      }
+      if (!isAddressConfirmStep(rawPosition, rawPageLabel)) {
+        if (h.digilockerConfirmEditMode) h.digilockerConfirmEditMode = false;
+        if (h.addressConfirmEditMode) h.addressConfirmEditMode = false;
+      }
     }
 
     const showDocumentsSection = false;
@@ -8260,8 +8627,8 @@ export function HomePage(props: Props) {
   }, []);
 
   // FutureBuilder<bool>(future: StorageService.hasAccessToken()) – re-queried on every rebuild.
-  // Skip during Send OTP / resend — journey JWT is temporarily stored for kyc_post and must
-  // not flip chrome to "authenticated" (that caused a full-screen reload flash).
+  // Skip during Send OTP / resend — token may be written mid-request and must not flip chrome
+  // to "authenticated" (that caused a full-screen reload flash).
   useEffect(() => {
     let cancelled = false;
     if (h.submitLoading || h.resendOtpLoading) return;
