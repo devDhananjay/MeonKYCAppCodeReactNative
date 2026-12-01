@@ -6,28 +6,19 @@ import {HttpResponse, httpGet, httpPost} from './http';
 
 type Json = Record<string, any>;
 
-/** Android logcat truncates ~4k/line — chunk so full payloads still appear. */
-const LOG_CHUNK = 3500;
+/** Keep request bodies readable; never dump full get-context (freezes JS / Metro). */
+const MAX_LOG_BODY = 800;
 
 function prettyPayload(raw: string | null | undefined): string {
   if (raw == null || raw.length === 0) return '(empty)';
+  let text: string;
   try {
-    return JSON.stringify(JSON.parse(raw), null, 2);
+    text = JSON.stringify(JSON.parse(raw), null, 2);
   } catch (_) {
-    return raw;
+    text = raw;
   }
-}
-
-function logChunks(prefix: string, text: string): void {
-  if (text.length <= LOG_CHUNK) {
-    debugPrint(`${prefix}\n${text}`);
-    return;
-  }
-  const total = Math.ceil(text.length / LOG_CHUNK);
-  for (let i = 0; i < total; i++) {
-    const part = text.substring(i * LOG_CHUNK, (i + 1) * LOG_CHUNK);
-    debugPrint(`${prefix} [${i + 1}/${total}]\n${part}`);
-  }
+  if (text.length <= MAX_LOG_BODY) return text;
+  return `${text.substring(0, MAX_LOG_BODY)}\n… truncated ${text.length - MAX_LOG_BODY} chars`;
 }
 
 function log(tag: string, message: string, extra?: string): void {
@@ -35,7 +26,7 @@ function log(tag: string, message: string, extra?: string): void {
     debugPrint(`[API ${tag}] ${message}`);
     return;
   }
-  logChunks(`[API ${tag}] ${message}`, extra);
+  debugPrint(`[API ${tag}] ${message}\n${extra}`);
 }
 
 /** Reads the JWT payload as a map (null if the token is malformed). */
@@ -68,30 +59,24 @@ function csrfFromAccessToken(token: string): string | null {
 
 function applyBearerAndCsrf(headers: Record<string, string>, token: string | null): void {
   if (token == null || token.length === 0) return;
+  // Live Meon KYC is token-only — do not send session_id / journey cookies
+  // (stale cookies caused hangs, multiple-tabs, and false session-expired).
   headers.Authorization = `Bearer ${token}`;
   const csrf = csrfFromAccessToken(token);
   if (csrf != null) headers['X-CSRF-TOKEN'] = csrf;
-  // Web KYC needs BOTH:
-  // - `journey_access_token=<jwt>`
-  // - Flask `session_id=...` from Set-Cookie on journey bootstrap (NOT inside the JWT).
-  // Without session_id, kyc_post returns "Looks like your session expired".
-  const cookieParts: string[] = [];
-  const existing = headers.Cookie?.trim();
-  if (existing != null && existing.length > 0) cookieParts.push(existing);
-  cookieParts.push(`journey_access_token=${token}`);
-  const sessionId =
-    StorageService.getJourneySessionId() ?? BaseAPI.sessionIdFromJwtAccessToken(token);
-  if (sessionId != null) cookieParts.push(`session_id=${sessionId}`);
-  headers.Cookie = cookieParts.join('; ');
+  delete headers.Cookie;
 }
 
 class BaseAPIClass {
   /**
    * Default timeout for JSON KYC API calls (`get-workflow-details`, `get-context`, etc.).
-   * Keep this far below the old 600s so a hung network cannot stick the UI on
-   * "Setting up your KYC journey..." indefinitely.
+   * 30s: live get-context often takes 10–15s; 20s caused false timeouts that wiped
+   * mid-journey sessions. Hung calls still fail well before the old 45–60s wait.
    */
-  readonly requestTimeout = 45 * 1000;
+  readonly requestTimeout = 30 * 1000;
+
+  /** Stepper admin metadata — optional UI; fail fast, never block KYC. */
+  readonly stepperTimeout = 8 * 1000;
 
   /** Multipart uploads / heavy posts may still need a long window. */
   readonly uploadTimeout = 600 * 1000;
@@ -108,14 +93,6 @@ class BaseAPIClass {
     return csrfFromAccessToken(token);
   }
 
-  /** Flask session cookie - web/curl send `session_id=...`; match on mobile JSON calls. */
-  sessionIdFromJwtAccessToken(token: string): string | null {
-    const sid = jwtPayloadMap(token)?.session_id;
-    if (sid == null) return null;
-    const s = String(sid).trim();
-    return s.length === 0 ? null : s;
-  }
-
   async get(path: string, headers?: Record<string, string>): Promise<HttpResponse> {
     const url = `${this.baseUrl}${path}`;
     log('GET', `Request: ${url}`);
@@ -125,7 +102,11 @@ class BaseAPIClass {
     applyBearerAndCsrf(h, token);
     debugPrint(`[API GET] Request headers: ${JSON.stringify(Object.keys(h))}`);
     try {
-      const res = await httpGet(url, {headers: h, timeoutMs: this.requestTimeout});
+      const res = await httpGet(url, {
+        headers: h,
+        timeoutMs: this.requestTimeout,
+        omitCredentials: true,
+      });
       log('GET', `Response ${res.statusCode}: ${url} (${res.body.length} chars)`, prettyPayload(res.body));
       return res;
     } catch (e) {
@@ -136,9 +117,14 @@ class BaseAPIClass {
 
   async post(
     path: string,
-    options: {body?: any; headers?: Record<string, string>} = {},
+    options: {
+      body?: any;
+      headers?: Record<string, string>;
+      timeoutMs?: number;
+      omitCredentials?: boolean;
+    } = {},
   ): Promise<HttpResponse> {
-    const {body, headers} = options;
+    const {body, headers, timeoutMs} = options;
     const url = `${this.baseUrl}${path}`;
     const bodyStr =
       body == null
@@ -148,7 +134,8 @@ class BaseAPIClass {
         : String(body);
     log('POST', `Request: ${url}`, prettyPayload(bodyStr ?? '{}'));
     const token = await StorageService.getAccessToken();
-    debugPrint(`[API] Token present: ${token != null && token.length > 0} length=${token?.length ?? 0}`);
+    const hasToken = token != null && token.length > 0;
+    debugPrint(`[API] Token present: ${hasToken} length=${token?.length ?? 0}`);
     const h: Record<string, string> = {...(headers ?? {})};
     if (!('Content-Type' in h)) {
       h['Content-Type'] = 'application/json';
@@ -159,9 +146,17 @@ class BaseAPIClass {
       const res = await httpPost(url, {
         headers: h,
         body: bodyStr ?? '{}',
-        timeoutMs: this.requestTimeout,
+        timeoutMs: timeoutMs ?? this.requestTimeout,
+        omitCredentials: true,
       });
-      log('POST', `Response ${res.statusCode}: ${path} (${res.body.length} chars)`, prettyPayload(res.body));
+      // Success get-context bodies are huge (workflow Python/HTML). Log summary only —
+      // dumping the full JSON previously froze the JS thread and looked like "Unable to load".
+      const isGetContext = path.includes('/api/get-context/');
+      if (isGetContext || res.body.length > MAX_LOG_BODY) {
+        log('POST', `Response ${res.statusCode}: ${path} (${res.body.length} chars)`);
+      } else {
+        log('POST', `Response ${res.statusCode}: ${path} (${res.body.length} chars)`, prettyPayload(res.body));
+      }
 
       // Extract and log Position from get-context API response
       if (res.statusCode === 200) {

@@ -76,7 +76,9 @@ import {AlertDialogView} from '../components/AlertDialogView';
 import {EnvConfig} from '../config/env';
 import {useConditionalForm} from '../hooks/conditionalForm';
 import {useConnectivityRead} from '../services/connectivityController';
+import {persistAuthTokensFromBody} from '../services/authSession';
 import {StorageService} from '../services/storageService';
+import {ensureFreshAccessToken} from '../api/interceptor';
 import {useAppStore} from '../store/appStore';
 import {KycTheme} from '../theme/kycTheme';
 import {figmaTitleForStep} from '../theme/figmaTitles';
@@ -84,6 +86,7 @@ import {resolveOtpLengthFromField} from '../utils/otpLength';
 import {
   friendlyApiErrorMessage,
   invalidPanUserFacingMessage,
+  isMultipleTabsSessionError,
   kPdfDocumentEncryptedUserMessage,
 } from '../utils/apiErrorMessage';
 import * as CF from '../utils/conditionalFlow';
@@ -139,6 +142,11 @@ const ORANGE_400 = '#FFA726';
 const BP_WEALTH_TARIFF_PDF_ANDROID_ASSET = 'bpwealth_tariff_plan.pdf';
 /** Temporarily hide View Brokerage Plan + segments brokerage gate. Flip to true to restore. */
 const kShowViewBrokeragePlan = false;
+/**
+ * Stepper UI is off — never await stepper API during loadWorkflow.
+ * That call was hanging ~45s and kept "Setting up your KYC journey..." spinning.
+ */
+const kShowKycStepper = false;
 
 type Timer = ReturnType<typeof setTimeout> | null;
 
@@ -269,6 +277,19 @@ function createFields() {
     /** DigiLocker / KRA address confirm: false = UIDAI card; true = field list after "No, Edit". */
     digilockerConfirmEditMode: false,
     addressConfirmEditMode: false,
+    /**
+     * After KRA "No, Edit" save, confirm card must show the edited address.
+     * get-context redirect often wipes formData / returns empty fields and would
+     * otherwise fall back to the stale DigiLocker UIDAI blob.
+     */
+    addressConfirmDisplayOverride: null as string | null,
+    /**
+     * kyc-post already succeeded (e.g. OTP verify) but get-context failed (502/429).
+     * Re-POST would cause "Session overlap / another tab" — only refresh context.
+     */
+    postSubmitContextPending: false,
+    /** Only wipe leftover OTP JWT once per HomePage mount (true cold start). */
+    coldStartOtpResetDone: false,
     termsAccepted: true, // Terms & Conditions checkbox (mobile step) — auto-selected
     showTermsError: false, // Show validation message under T&C checkbox
     /** Mobile step: auto-tick Terms & Conditions once per visit. */
@@ -440,8 +461,9 @@ export function HomePage(props: Props) {
       const designTemplate = toStrOrNull(ctx?.design_template);
       if (designTemplate != null && designTemplate.includes('-')) {
         const parts = designTemplate.split('-');
-        if (parts.length >= 2) {
-          await store.fetchStepperWorkflow(widget.workflowName, parts[1]);
+        if (parts.length >= 2 && kShowKycStepper) {
+          // Never block internet-restore refresh on stepper metadata.
+          void store.fetchStepperWorkflow(widget.workflowName, parts[1]);
         }
       }
     }
@@ -544,11 +566,14 @@ export function HomePage(props: Props) {
     return '';
   }
 
-  async function recoverInvalidSessionViaSso(s: AppStore): Promise<boolean> {
-    if (!s.invalidUserSession) return false;
+  async function recoverInvalidSessionViaSso(
+    s: AppStore,
+    opts: {force?: boolean} = {},
+  ): Promise<boolean> {
+    if (!opts.force && !s.invalidUserSession) return false;
     debugPrint('[HomePage] Invalid session — clearing token and loading unauth workflow step');
     await StorageService.clearAuthTokens();
-    s.clearAuthError();
+    s.clearLoadErrors();
     clearAuthenticatedStepCache();
     h.ssoAttempted = true;
     h.ssoInProgress = false;
@@ -560,9 +585,183 @@ export function HomePage(props: Props) {
     return isMap(s.fields);
   }
 
+  function isStaleSessionTransportError(message: string | null | undefined): boolean {
+    const lower = (message ?? '').toLowerCase();
+    return (
+      lower.includes('took too long') ||
+      lower.includes('timeout') ||
+      lower.includes('timed out') ||
+      lower.includes('unable to reach') ||
+      lower.includes('network request failed') ||
+      lower.includes('check your internet connection') ||
+      lower.includes('check your connection')
+    );
+  }
+
+  /** get-user often returns FPR=`{special_json:{msg:"OTP set"}}` with no page fields. */
+  function isOtpSetLoginSignal(body: AnyMap | null, fpr: AnyMap | null): boolean {
+    const special =
+      (isMap(fpr) && isMap(fpr.special_json) ? fpr.special_json : null) ??
+      (isMap(body) && isMap(body.special_json) ? body.special_json : null);
+    const blob = `${toStr(special?.msg)} ${toStr(body?.msg)} ${toStr(fpr?.msg)}`.toLowerCase();
+    return (
+      blob.includes('otp set') ||
+      blob.includes('otp sent') ||
+      blob.includes('otp generated') ||
+      blob.includes('successfully logged in')
+    );
+  }
+
+  /**
+   * After "Session overlap / another tab" from kyc-post: keep JWT,
+   * pull latest get-context and continue from that step (do not leave user stuck).
+   */
+  async function recoverFromSessionOverlap(s: AppStore): Promise<void> {
+    debugPrint('[HomePage] Session overlap — refreshing latest step via get-context');
+    Fluttertoast.showToast({
+      msg: h.postSubmitContextPending
+        ? 'Step already saved. Loading your next screen…'
+        : 'Refreshing your latest step…',
+      gravity: 'TOP',
+    });
+    try {
+      s.clearLoadErrors();
+      // Overlap often follows a successful post + failed get-context. Retry with
+      // backoff — hammering immediately after 502 triggers 429 rate limits.
+      let ok = false;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (attempt > 0) {
+          const wait = 800 * attempt;
+          debugPrint(`[HomePage] overlap recover get-context retry ${attempt} after ${wait}ms`);
+          await delay(wait);
+        }
+        if (!mounted()) return;
+        s.clearLoadErrors();
+        await s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, '', {
+          timeoutMs: 25_000,
+        });
+        if (!mounted()) return;
+        if (isMap(s.fieldsWithAuth) && s.errorWithAuth == null) {
+          ok = true;
+          break;
+        }
+        if (!isTransientContextError(s.errorWithAuth) && !isMultipleTabsSessionError(s.errorWithAuth)) {
+          break;
+        }
+      }
+      if (ok) {
+        h.postSubmitContextPending = false;
+        h.activeFieldsSyncKey = null;
+        await applyFreshStepAfterSuccessfulSubmit(s);
+        clearSubmitFreeze();
+        setState(() => {
+          h.submitLoading = false;
+        });
+        await checkAndHandleRedirect(s);
+        Fluttertoast.showToast({
+          msg: 'Continue from your latest step',
+          gravity: 'TOP',
+        });
+        return;
+      }
+    } catch (e) {
+      debugPrint(`[HomePage] recoverFromSessionOverlap failed: ${e}`);
+    }
+    if (!mounted()) return;
+    Fluttertoast.showToast({
+      msg: 'Could not refresh your progress. Please wait a moment and try again.',
+      gravity: 'TOP',
+    });
+    clearSubmitFreeze();
+    setState(() => {
+      h.submitLoading = false;
+    });
+  }
+
+  /**
+   * When get-context hangs after a successful Send OTP, still open the OTP screen
+   * so the user can enter the SMS code (resend/get-context can catch up later).
+   */
+  function synthesizeLoginOtpContext(kind: 'mobile' | 'email'): AnyMap {
+    const position = kind === 'mobile' ? 'mobile_otp' : 'email_otp';
+    const cacheKeys =
+      kind === 'mobile'
+        ? ['otp', 'mobile_otp', 'mobile_number', 'mobile']
+        : ['otp', 'email_otp', 'email'];
+    let otpLen = kind === 'mobile' ? 6 : 4;
+    for (const k of cacheKeys) {
+      const cached = h.cachedOtpLengthByTarget[k];
+      if (cached != null && cached >= 4 && cached <= 8) {
+        otpLen = cached;
+        break;
+      }
+    }
+    return {
+      success: true,
+      context: {
+        position,
+        page: {
+          id: kind === 'mobile' ? '2' : '3',
+          name: position,
+          data: {label: position},
+          fields: [
+            {
+              name: 'otp',
+              type: 'otp',
+              validation: 'otp',
+              displayName: 'OTP',
+              otpLength: otpLen,
+              size: otpLen,
+              setOtp: true,
+            },
+          ],
+        },
+      },
+    };
+  }
+
   async function fetchContextAndRecoverIfNeeded(s: AppStore, queryString: string): Promise<boolean> {
     await s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, queryString);
     if (!mounted()) return false;
+
+    // Backend may still report "multiple tabs" — keep JWT and retry get-context once.
+    const multiTabsRaw = `${s.errorWithAuth ?? ''} ${s.lastGetContextRawBody ?? ''}`;
+    if (!isMap(s.fieldsWithAuth) && isMultipleTabsSessionError(multiTabsRaw)) {
+      debugPrint('[HomePage] get-context multiple-tabs/session-elsewhere — retry once with same token');
+      if (!mounted()) return false;
+      s.clearLoadErrors();
+      await s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, queryString);
+      if (!mounted()) return false;
+    }
+
+    // Timeout/network on refresh while we already have a step cached (e.g. detailspan):
+    // keep the journey — do NOT wipe tokens (that was kicking users to OTP/login).
+    if (
+      isMap(s.fieldsWithAuth) &&
+      s.errorWithAuth != null &&
+      isTransientContextError(s.errorWithAuth)
+    ) {
+      debugPrint(
+        '[HomePage] get-context transient error but cached step still valid — keeping session',
+      );
+      s.clearLoadErrors();
+      return true;
+    }
+
+    // Transient get-context fail with no cached step: KEEP token (refresh must not → login).
+    if (
+      !isMap(s.fieldsWithAuth) &&
+      (await StorageService.hasAccessToken()) &&
+      (isTransientContextError(s.errorWithAuth) || isStaleSessionTransportError(s.errorWithAuth)) &&
+      !s.isReturningFromWebView &&
+      !s.rpdSuccessReturn
+    ) {
+      debugPrint(
+        `[HomePage] get-context transient/timeout with no cached step — keeping token (err=${s.errorWithAuth})`,
+      );
+      return false;
+    }
+
     if (s.invalidUserSession) {
       // After RPD/payment WebView return, do not clear tokens → login screen.
       // Keep the return/retry UI so the user can refresh without losing the journey.
@@ -627,8 +826,10 @@ export function HomePage(props: Props) {
         return false;
       }
 
-      await StorageService.setAccessToken(tokens.accessToken);
-      await StorageService.setRefreshToken(tokens.refreshToken);
+      await persistAuthTokensFromBody({
+        access_token: tokens.accessToken,
+        refresh_token: tokens.refreshToken,
+      });
       await StorageService.setAuthSuccess('true');
 
       // Safety fallback in case backend still returns an OTP step.
@@ -657,17 +858,18 @@ export function HomePage(props: Props) {
     }
   }
 
-  async function loadWorkflow(): Promise<void> {
+  async function loadWorkflow(opts: {force?: boolean} = {}): Promise<void> {
     // Prevent concurrent calls — a second call while one is in flight is a no-op.
-    if (h.loadWorkflowActive) {
+    // `force` is for Try Again / header refresh after a stuck guard (unmounted finally).
+    if (h.loadWorkflowActive && !opts.force) {
       debugPrint('[HomePage] _loadWorkflow already running, skipping duplicate call');
       return;
     }
     if (!mounted()) return;
-    setState(() => {
-      h.loadWorkflowActive = true;
-      h.digilockerUserDetailsFetchStarted = false;
-    });
+    // Set synchronously before any notifyListeners so clearing errors does not flash old UI.
+    h.loadWorkflowActive = true;
+    h.digilockerUserDetailsFetchStarted = false;
+    if (mounted()) rerender();
 
     debugPrint(`[HomePage] _loadWorkflow START: ${widget.company} / ${widget.workflowName}`);
     debugPrint(`[HomePage] _loadWorkflow queryParams: ${toStr(queryParams)}`);
@@ -705,15 +907,25 @@ export function HomePage(props: Props) {
       }
 
       if (hasToken) {
+        // Soft refresh before get-context so an near-expired access JWT does not force login.
+        try {
+          await ensureFreshAccessToken();
+        } catch (e) {
+          debugPrint(`[HomePage] ensureFreshAccessToken before get-context: ${e}`);
+        }
         // Flutter BP: pass Digio/query params as-is (success, tr_id, transaction_id, …).
         const queryString = queryStringOf(queryParams);
 
         await fetchContextAndRecoverIfNeeded(s, queryString);
 
+        const stillHasToken = await StorageService.hasAccessToken();
+        const hasAuthContext =
+          isMap(s.fieldsWithAuth) || h.cachedAuthenticatedPageFields != null;
+
         // Token cleared / session invalid → show unauth workflow current step.
         // Never do this while returning from RPD/WebView — that flashes the login screen
         // right after payment instead of advancing to the next KYC step.
-        if (!(await StorageService.hasAccessToken()) || !isMap(s.fieldsWithAuth)) {
+        if (!stillHasToken || !hasAuthContext) {
           if (s.isReturningFromWebView || s.rpdSuccessReturn || isRpdSuccessCompletionReturn()) {
             debugPrint(
               '[HomePage] Auth/context missing during WebView/RPD return — keeping return UI (not login)',
@@ -725,6 +937,44 @@ export function HomePage(props: Props) {
             });
             return;
           }
+
+          // 502/429/"temporarily busy" ≠ expired token. Keep JWT and show Try Again.
+          if (stillHasToken && isTransientContextError(s.errorWithAuth)) {
+            debugPrint(
+              `[HomePage] get-context transient fail (err=${s.errorWithAuth}) — keeping token, not login`,
+            );
+            h.isAuthenticated = true;
+            debugPrint('[HomePage] _loadWorkflow DONE (token kept, retry UI)');
+            return;
+          }
+
+          // Real auth failure only (invalid user / 401). Never wipe on infra blips.
+          if (stillHasToken && s.invalidUserSession) {
+            debugPrint(
+              `[HomePage] get-context invalid session (err=${s.errorWithAuth ?? 'n/a'}) — clearing for login`,
+            );
+            await KycAPI.clearJourneySession(widget.company, widget.workflowName);
+            clearAuthenticatedStepCache();
+            h.isAuthenticated = false;
+            await delay(300);
+            s.clearLoadErrors();
+            if (!isMap(s.fields)) {
+              await s.fetchWorkflowFields(widget.company, widget.workflowName);
+            }
+            debugPrint(`[HomePage] _loadWorkflow DONE (unauth fallback), store.error=${s.error}`);
+            return;
+          }
+
+          if (stillHasToken) {
+            debugPrint(
+              `[HomePage] get-context failed without context (err=${s.errorWithAuth ?? 'n/a'}) — keeping token for Try Again`,
+            );
+            h.isAuthenticated = true;
+            debugPrint('[HomePage] _loadWorkflow DONE (token kept, no context yet)');
+            return;
+          }
+
+          s.clearLoadErrors();
           if (!isMap(s.fields)) {
             await s.fetchWorkflowFields(widget.company, widget.workflowName);
           }
@@ -732,10 +982,19 @@ export function HomePage(props: Props) {
           return;
         }
 
-        // Cold start still on mobile/email OTP → show login (mobile entry), not Enter OTP.
-        // Users expect the number screen by default; leftover OTP sessions feel like a bug.
-        // Skip after WebView/RPD return — never wipe session back to login post-payment.
-        if (!s.isReturningFromWebView && !s.rpdSuccessReturn && !isRpdSuccessCompletionReturn()) {
+        // True cold start only: leftover JWT parked on OTP with no in-progress Send OTP.
+        // Never wipe mid-journey (OTP just verified + get-context 502/429 looked like
+        // "another tab" after a forced reload cleared the session).
+        if (
+          !h.coldStartOtpResetDone &&
+          !opts.force &&
+          !h.postSubmitContextPending &&
+          !s.isReturningFromWebView &&
+          !s.rpdSuccessReturn &&
+          !isRpdSuccessCompletionReturn() &&
+          (h.persistedMobileDigitsForOtp == null || h.persistedMobileDigitsForOtp.length < 10) &&
+          (h.persistedEmailForOtp == null || !h.persistedEmailForOtp.includes('@'))
+        ) {
           const bootCtx =
             isMap(s.fieldsWithAuth) && isMap(s.fieldsWithAuth.context) ? s.fieldsWithAuth.context : null;
           const bootPos = (toStrOrNull(bootCtx?.position) ?? '').toLowerCase();
@@ -744,9 +1003,10 @@ export function HomePage(props: Props) {
             bootPos.startsWith('mobile_otp') ||
             bootPos === 'email_otp' ||
             bootPos.startsWith('email_otp');
+          h.coldStartOtpResetDone = true;
           if (stuckOnLoginOtp) {
             debugPrint(
-              `[HomePage] Boot session on ${bootPos} — clearing auth so mobile login shows by default`,
+              `[HomePage] Cold start on ${bootPos} — clearing leftover auth for mobile login`,
             );
             await KycAPI.clearJourneySession(widget.company, widget.workflowName);
             await StorageService.clearAuthTokens();
@@ -762,6 +1022,8 @@ export function HomePage(props: Props) {
             debugPrint('[HomePage] _loadWorkflow DONE (reset OTP session → mobile login)');
             return;
           }
+        } else if (!h.coldStartOtpResetDone) {
+          h.coldStartOtpResetDone = true;
         }
 
         // Extract workflowId from design_template (format: "company-workflowId-number")
@@ -785,9 +1047,12 @@ export function HomePage(props: Props) {
           }
         }
 
-        if (workflowId != null && workflowId.length > 0) {
-          debugPrint(`[HomePage] Fetching stepper workflow: ${widget.workflowName} / ${workflowId}`);
-          await s.fetchStepperWorkflow(widget.workflowName, workflowId);
+        if (workflowId != null && workflowId.length > 0 && kShowKycStepper) {
+          // Fire-and-forget: stepper must not hold the main KYC loader.
+          debugPrint(`[HomePage] Fetching stepper workflow (bg): ${widget.workflowName} / ${workflowId}`);
+          void s.fetchStepperWorkflow(widget.workflowName, workflowId);
+        } else if (workflowId != null && workflowId.length > 0) {
+          debugPrint('[HomePage] Skipping stepper fetch (kShowKycStepper=false)');
         }
 
         // Check if KYC is completed (is_admin: true)
@@ -886,11 +1151,13 @@ export function HomePage(props: Props) {
           let refreshed = s.fieldsWithAuth;
           if (mounted() && !isMap(refreshed)) {
             const err = toStr(s.errorWithAuth ?? '');
-            const shouldRetryMultipleTabs = err.toLowerCase().includes('multiple tabs');
+            const shouldRetryMultipleTabs = isMultipleTabsSessionError(
+              `${err} ${s.lastGetContextRawBody ?? ''}`,
+            );
 
             if (shouldRetryMultipleTabs) {
-              debugPrint('[HomePage] get-context failed due to multiple tabs - retrying once...');
-              await delay(800);
+              debugPrint('[HomePage] get-context failed due to multiple tabs — retry with same token');
+              await delay(400);
               await s.fetchWorkflowFieldsWithAuth(
                 widget.company,
                 widget.workflowName,
@@ -989,8 +1256,10 @@ export function HomePage(props: Props) {
       if (h.returnFlowWatchdogTimer != null) clearTimeout(h.returnFlowWatchdogTimer);
       h.returnFlowWatchdogTimer = null;
 
+      // Always clear — if we only clear when mounted(), a Strict Mode / navigate race
+      // leaves loadWorkflowActive=true forever and Try Again becomes a permanent no-op.
+      h.loadWorkflowActive = false;
       if (mounted()) {
-        h.loadWorkflowActive = false;
         rerender();
       }
 
@@ -1911,6 +2180,40 @@ export function HomePage(props: Props) {
     return isEmailCaptureStep(position, pageLabel);
   }
 
+  /** Mobile login Send OTP must always hit `/api/get-user` — never kyc-post-v2. */
+  function isMobileLoginSendOtpStep(
+    position: string | null | undefined,
+    pageLabel: string | null | undefined,
+  ): boolean {
+    const p = (position ?? '').toLowerCase();
+    const l = (pageLabel ?? '').toLowerCase();
+    return p === 'mobile' || l === 'mobile';
+  }
+
+  /**
+   * Stale JWT on the login screen used to flip `isAuth=true` and route Continue to
+   * `handleCommonSubmit` (no get-user → no SMS). Force the Send-OTP path instead.
+   */
+  function submitPrimaryAction(opts: {
+    isAuth: boolean;
+    position: string | null | undefined;
+    pageLabel: string | null | undefined;
+    skipValidation?: boolean;
+  }): void {
+    const skipValidation = opts.skipValidation ?? false;
+    const forceGetUser = isMobileLoginSendOtpStep(opts.position, opts.pageLabel);
+    if (opts.isAuth && !forceGetUser) {
+      void handleCommonSubmit(skipValidation);
+      return;
+    }
+    if (forceGetUser && opts.isAuth) {
+      debugPrint(
+        '[HomePage] Mobile Send OTP — forcing get-user path (ignoring stale isAuth token)',
+      );
+    }
+    void handleSubmit(skipValidation);
+  }
+
   function isEmailCaptureStep(position: string | null | undefined, pageLabel: string | null | undefined): boolean {
     const p = (position ?? '').toLowerCase();
     const l = (pageLabel ?? '').toLowerCase();
@@ -2026,7 +2329,7 @@ export function HomePage(props: Props) {
   }
 
   async function refreshWorkflowFromHeader(s: AppStore): Promise<void> {
-    s.clearAuthError();
+    s.clearLoadErrors();
     if (!mounted()) return;
     setState(() => {
       h.webViewReturnError = null;
@@ -2035,7 +2338,7 @@ export function HomePage(props: Props) {
       h.refreshLoading = true;
     });
     try {
-      await loadWorkflow();
+      await loadWorkflow({force: true});
       if (!mounted()) return;
       const active = getActiveFields(s);
       const list = (active?.fields as any[] | null | undefined) ?? [];
@@ -2046,9 +2349,9 @@ export function HomePage(props: Props) {
       clearFatcaTaxResidencySubmitBlockIfFormAllows(list);
       if (mounted()) rerender();
     } finally {
-      if (mounted()) setState(() => {
-        h.refreshLoading = false;
-      });
+      // Always clear — same stuck-guard race as loadWorkflowActive.
+      h.refreshLoading = false;
+      if (mounted()) rerender();
     }
   }
 
@@ -2501,12 +2804,22 @@ export function HomePage(props: Props) {
               });
             }
             const nLc = n.toLowerCase();
+            const fieldValidation = (toStrOrNull(f?.validation) ?? '').toLowerCase();
+            const isPanNumberField =
+              nLc === 'pan_number' ||
+              nLc === 'temp_pan_no' ||
+              nLc === 'pan_no' ||
+              fieldValidation === 'pan';
             if (
-              (nLc === 'pan_number' || nLc === 'temp_pan_no' || nLc === 'pan_no') &&
+              isPanNumberField &&
               (isPanKycStep(position, pageLabel) || KD.isDetailspanKycStep(position, pageLabel))
             ) {
-              const panValue = toStr(v ?? '').trim().toUpperCase();
-              if (isValidIndianPan(panValue)) {
+              // Prefer processed form value (uppercased / capped) over raw keystroke.
+              const panValue = toStr(formNotifier.formData[n] ?? v ?? '')
+                .trim()
+                .toUpperCase();
+              // Auto-fetch as soon as PAN length/format is complete — no keyboard Done needed.
+              if (panValue.length === 10 && isValidIndianPan(panValue)) {
                 void maybeFetchPanExportData({pan: panValue});
               }
             }
@@ -2520,14 +2833,19 @@ export function HomePage(props: Props) {
               }
             }
             const nLc = n.toLowerCase();
+            const blurField = fieldList.find(x => isMap(x) && x.name === n) ?? null;
+            const fieldValidation = (toStrOrNull(blurField?.validation) ?? '').toLowerCase();
             const isPanNumberField =
-              nLc === 'pan_number' || nLc === 'temp_pan_no' || nLc === 'pan_no';
+              nLc === 'pan_number' ||
+              nLc === 'temp_pan_no' ||
+              nLc === 'pan_no' ||
+              fieldValidation === 'pan';
             if (
               isPanNumberField &&
               (isPanKycStep(position, pageLabel) || KD.isDetailspanKycStep(position, pageLabel))
             ) {
               const panValue = toStr(formNotifier.formData[n] ?? '').trim().toUpperCase();
-              if (isValidIndianPan(panValue)) {
+              if (panValue.length === 10 && isValidIndianPan(panValue)) {
                 void maybeFetchPanExportData({pan: panValue});
               }
             }
@@ -2816,6 +3134,12 @@ export function HomePage(props: Props) {
         for (const k of Object.keys(data)) delete data[k];
         data.mobile_number = digits;
         h.persistedMobileDigitsForOtp = digits;
+        // Fresh mobile login: drop any previous JWT before unauth get-user.
+        debugPrint('[HomePage] Mobile Send OTP — clearing previous tokens before get-user');
+        await KycAPI.clearJourneySession(widget.company, widget.workflowName);
+        clearAuthenticatedStepCache();
+        h.isAuthenticated = false;
+        s.clearLoadErrors();
       }
       debugPrint(`[HomePage] Form data (Send OTP): ${JSON.stringify(data)}`);
       const activeFields = getActiveFields(s);
@@ -2910,7 +3234,7 @@ export function HomePage(props: Props) {
         debugPrint('[HomePage] _handleSubmit Files uploaded successfully, continuing with form submission');
       }
 
-      const postGetUser = async (): Promise<HttpResponse> => {
+      const postGetUser = async (timeoutMs?: number): Promise<HttpResponse> => {
         if (hasFile && !saveFilesAPI) {
           return ApiClient.postMultipart(async () => {
             const fields: Record<string, string> = {};
@@ -2928,10 +3252,34 @@ export function HomePage(props: Props) {
           });
         }
         const headers = {'Content-Type': 'application/json'};
-        return KycAPI.submitKyc(widget.company, widget.workflowName, data, headers);
+        return KycAPI.submitKyc(widget.company, widget.workflowName, data, headers, {
+          timeoutMs: timeoutMs ?? (isMobileSend ? 18_000 : undefined),
+        });
       };
 
-      let res = await postGetUser();
+      let res: HttpResponse;
+      try {
+        res = await postGetUser();
+      } catch (firstErr: any) {
+        // SMS often already went out while the HTTP socket hung. One clean retry —
+        // better a possible second SMS than a stuck mobile screen.
+        const msg = toStr(firstErr);
+        const timedOut =
+          msg.toLowerCase().includes('timeout') ||
+          msg.toLowerCase().includes('timed out') ||
+          msg.toLowerCase().includes('aborted');
+        if (isMobileSend && timedOut) {
+          debugPrint(`[HomePage] get-user timed out after SMS likely sent — retry once: ${msg}`);
+          Fluttertoast.showToast({
+            msg: 'OTP may have been sent. Retrying…',
+            gravity: 'TOP',
+          });
+          await delay(800);
+          res = await postGetUser(15_000);
+        } else {
+          throw firstErr;
+        }
+      }
       const bodyLower = res.body.toLowerCase();
       const needsFreshSession =
         res.statusCode === 401 ||
@@ -2947,13 +3295,24 @@ export function HomePage(props: Props) {
         await StorageService.clearAuthTokens();
         clearAuthenticatedStepCache();
         s.clearAuthError();
-        res = await postGetUser();
+        res = await postGetUser(15_000);
       }
 
       await handleSubmitResponse(res, s);
     } catch (e: any) {
       debugPrint(`[HomePage] Send OTP / Submit Exception: ${e}\n${e?.stack ?? ''}`);
-      Fluttertoast.showToast({msg: toStr(e), gravity: 'TOP'});
+      const msg = toStr(e);
+      const timedOut =
+        msg.toLowerCase().includes('timeout') ||
+        msg.toLowerCase().includes('timed out') ||
+        msg.toLowerCase().includes('aborted');
+      Fluttertoast.showToast({
+        msg: timedOut
+          ? 'Request timed out. If you got the OTP SMS, tap Send OTP again to open the OTP screen.'
+          : msg,
+        gravity: 'TOP',
+        long: timedOut,
+      });
     } finally {
       if (mounted() && h.submitFrozenPage != null) {
         clearSubmitFreeze();
@@ -2996,12 +3355,9 @@ export function HomePage(props: Props) {
         const submitLabel = toStrOrNull(ctxBeforeRefresh?.page?.data?.label)?.toLowerCase() ?? '';
         const submittedPersonalDetailsWithRpdReturn = s.rpdReturn && isPersonalDetailsStep(submitPosition, submitLabel);
 
-        const token = typeof body?.access_token === 'string' ? (body.access_token as string) : null;
-        const refresh = typeof body?.refresh_token === 'string' ? (body.refresh_token as string) : null;
         // Tokens must be stored before get-context (Authorization header).
-        // Other secure writes match Flutter: fire-and-forget so Keychain cannot block step advance.
-        if (token != null) await StorageService.setAccessToken(token);
-        if (refresh != null) await StorageService.setRefreshToken(refresh);
+        // Nested / alternate keys (refresh_token, refresh, token) handled in authSession.
+        await persistAuthTokensFromBody(body);
         void StorageService.setAuthSuccess('true');
         void StorageService.setMessage(toStrOrNull(body?.msg) ?? '');
         void StorageService.setUserStep(toStrOrNull(body?.position) ?? '');
@@ -3017,32 +3373,54 @@ export function HomePage(props: Props) {
         if (submittedPersonalDetailsWithRpdReturn) {
           clearRpdReturnState(s);
         }
-        // Keep filled values visible until get-context returns; then clear and apply new step.
-        await s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, '');
-        if (mounted() && s.errorWithAuth != null) {
-          if (s.hasPdfDocumentEncryptedContextError) {
-            recoverFromPdfDocumentEncryptedError(s);
-            finishSubmitTransition({store: s, applyFreshStep: false});
-            return;
+
+        const otpSetSignal = isOtpSetLoginSignal(body, fpr);
+        const loginKind: 'mobile' | 'email' | null =
+          digitsBeforeReset.length === 10
+            ? 'mobile'
+            : emailBeforeReset.includes('@')
+              ? 'email'
+              : null;
+
+        // Fast path: get-user often embeds the next step in first_page_response.
+        // For onefc, FPR is often only `{special_json:{msg:"OTP set"}}` — no page fields.
+        let skippedBlockingContext = false;
+        if (isMap(fpr) && s.applyAuthContextPayload(fpr)) {
+          skippedBlockingContext = true;
+          debugPrint('[HomePage] Applied first_page_response — skipping blocking get-context');
+          void s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, '', {
+            silent: true,
+            timeoutMs: 20_000,
+          });
+        } else {
+          // Keep filled values visible until get-context returns; then clear and apply new step.
+          const contextResult = await refreshContextAfterSubmitOrKeepSession(s, {
+            timeoutMs: 25_000,
+            retryTimeoutMs: 20_000,
+          });
+          if (contextResult !== 'ok') {
+            // OTP SMS already sent but get-context hung — do NOT stay on mobile login.
+            if (otpSetSignal && loginKind != null && token != null) {
+              debugPrint(
+                `[HomePage] get-context failed after OTP set — synthesizing ${loginKind}_otp step`,
+              );
+              s.applyAuthContextPayload(synthesizeLoginOtpContext(loginKind));
+              // Replace synthetic page with real get-context when network recovers.
+              void s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, '', {
+                silent: true,
+                timeoutMs: 30_000,
+              });
+              Fluttertoast.showToast({
+                msg:
+                  loginKind === 'mobile' && digitsBeforeReset.length === 10
+                    ? `OTP sent to +91 ${digitsBeforeReset.slice(0, 5)} ${digitsBeforeReset.slice(5)}`
+                    : 'OTP sent',
+                gravity: 'TOP',
+              });
+            } else {
+              return;
+            }
           }
-          if (s.hasInvalidPanContextError) {
-            recoverFromInvalidPanContextError(s);
-            return;
-          }
-          if (isHtmlOrInfraErrorBody(s.errorWithAuth)) {
-            debugPrint('[HomePage] get-context failed with server/HTML response — keeping session (not clearing storage)');
-            Fluttertoast.showToast({
-              msg: 'Could not refresh your progress. Please try again.',
-              gravity: 'TOP',
-            });
-            finishSubmitTransition({store: s, applyFreshStep: false});
-            return;
-          }
-          const errMsg = s.errorWithAuth ?? 'Session updated. Please continue.';
-          await clearCookiesAndRefresh(s);
-          Fluttertoast.showToast({msg: errMsg, gravity: 'TOP'});
-          finishSubmitTransition({store: s, applyFreshStep: false});
-          return;
         }
         if (mounted()) {
           const authResponse = s.fieldsWithAuth;
@@ -3056,7 +3434,7 @@ export function HomePage(props: Props) {
           }
         }
         if (mounted()) {
-          await delay(300);
+          if (!skippedBlockingContext) await delay(150);
           // Match Flutter: apply fresh step first, then unfreeze + clear loading.
           h.activeFieldsSyncKey = null;
           await applyFreshStepAfterSuccessfulSubmit(s);
@@ -3550,9 +3928,15 @@ export function HomePage(props: Props) {
     debugPrint(
       `[HomePage] afterKycPostV2Success START step=${toStrOrNull(body?.step) ?? ''} position=${toStrOrNull(body?.position) ?? ''}`,
     );
+    // Some steps rotate JWTs in the kyc-post body — keep refresh pair in sync.
+    if (body != null) {
+      void persistAuthTokensFromBody(body);
+    }
     const ctxBeforeRefresh = isMap(s.fieldsWithAuth) && isMap(s.fieldsWithAuth.context) ? s.fieldsWithAuth.context : null;
     const submitPosition = toStrOrNull(ctxBeforeRefresh?.position)?.toLowerCase() ?? '';
     const submitLabel = toStrOrNull(ctxBeforeRefresh?.page?.data?.label)?.toLowerCase() ?? '';
+    // Persist edited confirm-step values before get-context (redirects often return empty fields).
+    retainEditedConfirmStepValues(submissionData, submitPosition, submitLabel);
     if (submissionIncludedRpdReturn(s, submissionData, {position: submitPosition, pageLabel: submitLabel})) {
       clearRpdReturnState(s);
     }
@@ -3580,40 +3964,53 @@ export function HomePage(props: Props) {
         payload: contextPayload,
       });
     }
-    await s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, '', {postBody: getContextPostBody});
+    const contextResult = await refreshContextAfterSubmitOrKeepSession(s, {
+      postBody: getContextPostBody,
+    });
     if (logBank18GetContext) {
       logBank18Api({
         phase: 'STEP-3 → get-context RESPONSE',
         endpoint: getContextPath,
-        statusCode: 200,
+        statusCode: contextResult === 'ok' ? 200 : 0,
         responseJson: isMap(s.fieldsWithAuth) ? {...s.fieldsWithAuth} : null,
       });
     }
-    if (mounted() && s.errorWithAuth != null) {
-      if (s.hasPdfDocumentEncryptedContextError) {
-        recoverFromPdfDocumentEncryptedError(s);
-        finishSubmitTransition({store: s, applyFreshStep: false});
-        return;
-      }
-      if (s.hasInvalidPanContextError) {
-        recoverFromInvalidPanContextError(s);
-        return;
-      }
-      if (isHtmlOrInfraErrorBody(s.errorWithAuth)) {
-        debugPrint('[HomePage] get-context failed with server/HTML response — keeping session (not clearing storage)');
-        Fluttertoast.showToast({
-          msg: 'Could not refresh your progress. Please try again.',
-          gravity: 'TOP',
-        });
-        finishSubmitTransition({store: s, applyFreshStep: false});
-        return;
-      }
-      const errMsg = s.errorWithAuth ?? 'Session updated. Please continue.';
-      await clearCookiesAndRefresh(s);
-      Fluttertoast.showToast({msg: errMsg, gravity: 'TOP'});
-      finishSubmitTransition({store: s, applyFreshStep: false});
+    if (contextResult === 'kept_session') {
+      // Post saved but get-context failed (502/429). Do NOT leave user to re-submit
+      // the same OTP/step — that produces "Session overlap / another tab".
+      h.postSubmitContextPending = true;
+      debugPrint('[HomePage] post succeeded, context pending — will refresh instead of re-POST');
+      Fluttertoast.showToast({
+        msg: 'Saved. Loading your next step…',
+        gravity: 'TOP',
+      });
+      // Background retries so we advance without another OTP tap.
+      void (async () => {
+        for (let i = 1; i <= 3; i++) {
+          await delay(1200 * i);
+          if (!mounted() || !h.postSubmitContextPending) return;
+          s.clearLoadErrors();
+          await s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, '', {
+            timeoutMs: 20_000,
+          });
+          if (!mounted()) return;
+          if (isMap(s.fieldsWithAuth) && s.errorWithAuth == null) {
+            h.postSubmitContextPending = false;
+            h.activeFieldsSyncKey = null;
+            await applyFreshStepAfterSuccessfulSubmit(s);
+            clearSubmitFreeze();
+            setState(() => {
+              h.submitLoading = false;
+            });
+            await checkAndHandleRedirect(s);
+            return;
+          }
+        }
+      })();
       return;
     }
+    if (contextResult !== 'ok') return;
+    h.postSubmitContextPending = false;
     if (mounted()) {
       const authResponse = s.fieldsWithAuth;
       if (responseIndicatesKycCompleted(authResponse)) {
@@ -3754,10 +4151,17 @@ export function HomePage(props: Props) {
     }
     Keyboard.dismiss();
     debugPrint('[HomePage] _handleCommonSubmit START');
+    // Set sync before any await so a second tap / Google auto-continue cannot double-post.
+    h.submitLoading = true;
     setState(() => {
       beginSubmitTransition(s);
-      h.submitLoading = true;
     });
+    // Prior kyc-post already succeeded; get-context failed. Re-POST → "another tab" overlap.
+    if (h.postSubmitContextPending) {
+      debugPrint('[HomePage] postSubmitContextPending — refresh context only (skip re-POST)');
+      await recoverFromSessionOverlap(s);
+      return;
+    }
     let currentPosition = '';
     let lowerPath = '';
     try {
@@ -4004,10 +4408,65 @@ export function HomePage(props: Props) {
             payload: {...data},
           });
         }
-        res = await ApiClient.post(endpoint, {
-          body: data,
-          headers: {'Content-Type': 'application/json'},
-        });
+        try {
+          res = await ApiClient.post(endpoint, {
+            body: data,
+            headers: {'Content-Type': 'application/json'},
+          });
+        } catch (postErr: any) {
+          const errMsg = toStr(postErr).toLowerCase();
+          const timedOut =
+            errMsg.includes('timeout') ||
+            errMsg.includes('timed out') ||
+            errMsg.includes('aborted');
+          if (!timedOut) throw postErr;
+          // Blind re-POST after timeout causes "Session overlap" — the first request may
+          // still be running / already succeeded on the server. Sync get-context first.
+          debugPrint(`[HomePage] kyc-post timed out — syncing get-context before retry: ${postErr}`);
+          Fluttertoast.showToast({msg: 'Checking your progress…', gravity: 'TOP'});
+          await delay(800);
+          s.clearLoadErrors();
+          try {
+            await s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, '', {
+              timeoutMs: 20_000,
+            });
+          } catch (syncErr) {
+            debugPrint(`[HomePage] get-context sync after kyc-post timeout failed: ${syncErr}`);
+          }
+          if (!mounted()) return;
+          const syncedPos =
+            (toStrOrNull(
+              isMap(s.fieldsWithAuth) && isMap(s.fieldsWithAuth.context)
+                ? s.fieldsWithAuth.context.position
+                : null,
+            ) ?? '')
+              .toLowerCase()
+              .trim();
+          if (
+            isMap(s.fieldsWithAuth) &&
+            s.errorWithAuth == null &&
+            syncedPos.length > 0 &&
+            syncedPos !== currentPosition
+          ) {
+            debugPrint(
+              `[HomePage] kyc-post timeout but step already advanced ${currentPosition} → ${syncedPos}`,
+            );
+            h.activeFieldsSyncKey = null;
+            await applyFreshStepAfterSuccessfulSubmit(s);
+            clearSubmitFreeze();
+            setState(() => {
+              h.submitLoading = false;
+            });
+            await checkAndHandleRedirect(s);
+            return;
+          }
+          debugPrint('[HomePage] Still on same step after timeout — one careful kyc-post retry');
+          res = await ApiClient.post(endpoint, {
+            body: data,
+            headers: {'Content-Type': 'application/json'},
+            timeoutMs: 25_000,
+          });
+        }
       }
       let body: AnyMap | null;
       try {
@@ -4115,6 +4574,11 @@ export function HomePage(props: Props) {
         debugPrint('[HomePage] PAN verify: already exists — treated as success, advancing');
         showPanStepKycPostFeedback('PAN verified successfully', {isError: false});
         await afterKycPostV2Success(s, {success: true, message: 'working'}, data);
+      } else if (
+        isMultipleTabsSessionError(`${toStr(body?.msg)} ${res.body}`)
+      ) {
+        // Timeout retry / parallel tabs → "Session overlap detected… another tab"
+        await recoverFromSessionOverlap(s);
       } else {
         const errMsg = resolveSubmitErrorMessage({
           position: currentPosition,
@@ -4172,6 +4636,9 @@ export function HomePage(props: Props) {
   /**
    * When [AppStore.errorWithAuth] is set to an HTML/5xx page, the session is usually still valid;
    * wiping storage only forces an unauthenticated workflow load (`hasToken=false`).
+   *
+   * NOTE: AppStore stores the *friendly* message (e.g. "Our servers are temporarily
+   * unavailable"), not raw "502 Bad Gateway" — match both.
    */
   function isHtmlOrInfraErrorBody(err: string | null | undefined): boolean {
     if (err == null || err.length === 0) return false;
@@ -4180,10 +4647,99 @@ export function HomePage(props: Props) {
       t.startsWith('<!doctype') ||
       t.includes('<html') ||
       t.includes('internal server error') ||
-      t.includes('502 bad gateway') ||
-      t.includes('503 service unavailable') ||
-      t.includes('504 gateway')
+      t.includes('502') ||
+      t.includes('503') ||
+      t.includes('504') ||
+      t.includes('bad gateway') ||
+      t.includes('service unavailable') ||
+      t.includes('gateway timeout') ||
+      t.includes('temporarily unavailable') ||
+      t.includes('temporarily busy') ||
+      t.includes('something went wrong on our end') ||
+      t.includes("couldn't load this step right now") ||
+      t.includes('could not load this step right now') ||
+      t.includes('too many requests') ||
+      t.includes('rate limit') ||
+      t.includes('429') ||
+      t.includes('processing your journey')
     );
+  }
+
+  /** Timeout/network/5xx — keep JWT + current step; never kick user to login/OTP. */
+  function isTransientContextError(err: string | null | undefined): boolean {
+    return isHtmlOrInfraErrorBody(err) || isStaleSessionTransportError(err);
+  }
+
+  /**
+   * After submit, get-context sometimes times out on a slow network.
+   * Retry once; if still failing, keep the session and stay on the current step.
+   */
+  async function refreshContextAfterSubmitOrKeepSession(
+    s: AppStore,
+    opts: {postBody?: AnyMap | null; timeoutMs?: number; retryTimeoutMs?: number} = {},
+  ): Promise<'ok' | 'kept_session' | 'fatal'> {
+    const timeoutMs = opts.timeoutMs ?? 15_000;
+    const retryTimeoutMs = opts.retryTimeoutMs ?? 10_000;
+    await s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, '', {
+      postBody: opts.postBody,
+      timeoutMs,
+    });
+    if (!mounted()) return 'fatal';
+    if (s.errorWithAuth == null) return 'ok';
+
+    if (s.hasPdfDocumentEncryptedContextError) {
+      recoverFromPdfDocumentEncryptedError(s);
+      finishSubmitTransition({store: s, applyFreshStep: false});
+      return 'fatal';
+    }
+    if (s.hasInvalidPanContextError) {
+      recoverFromInvalidPanContextError(s);
+      return 'fatal';
+    }
+
+    if (isTransientContextError(s.errorWithAuth)) {
+      debugPrint(
+        `[HomePage] get-context transient error after submit — retry once (${s.errorWithAuth})`,
+      );
+      s.clearLoadErrors();
+      await delay(300);
+      if (!mounted()) return 'fatal';
+      await s.fetchWorkflowFieldsWithAuth(widget.company, widget.workflowName, '', {
+        postBody: opts.postBody,
+        timeoutMs: retryTimeoutMs,
+      });
+      if (!mounted()) return 'fatal';
+      if (s.errorWithAuth == null) return 'ok';
+
+      if (s.hasPdfDocumentEncryptedContextError) {
+        recoverFromPdfDocumentEncryptedError(s);
+        finishSubmitTransition({store: s, applyFreshStep: false});
+        return 'fatal';
+      }
+      if (s.hasInvalidPanContextError) {
+        recoverFromInvalidPanContextError(s);
+        return 'fatal';
+      }
+      if (isTransientContextError(s.errorWithAuth)) {
+        debugPrint(
+          '[HomePage] get-context still failing after retry — keeping session on current step',
+        );
+        Fluttertoast.showToast({
+          msg: 'Could not refresh your progress. Please try again.',
+          gravity: 'TOP',
+        });
+        s.clearLoadErrors();
+        finishSubmitTransition({store: s, applyFreshStep: false});
+        return 'kept_session';
+      }
+    }
+
+    // Real session/auth failure only — wipe and restart login.
+    const errMsg = s.errorWithAuth ?? 'Session updated. Please continue.';
+    await clearCookiesAndRefresh(s);
+    Fluttertoast.showToast({msg: errMsg, gravity: 'TOP'});
+    finishSubmitTransition({store: s, applyFreshStep: false});
+    return 'fatal';
   }
 
   /** Keep user on the current upload step after backend rejects encrypted/closed PDF. */
@@ -4378,13 +4934,18 @@ export function HomePage(props: Props) {
   }
 
   async function clearCookiesAndRefresh(s?: AppStore): Promise<void> {
+    await KycAPI.clearJourneySession(widget.company, widget.workflowName);
     await StorageService.clearAll();
-    s?.clearAuthError();
-    if (mounted()) void loadWorkflow();
+    s?.clearLoadErrors();
+    if (mounted()) void loadWorkflow({force: true});
   }
 
   function readFormPanNumber(): string {
+    const o = h.panExportDisplayOverride;
     const raw =
+      o?.pan_number ??
+      o?.temp_pan_no ??
+      o?.pan_no ??
       formNotifier.formData.pan_number ??
       formNotifier.formData.temp_pan_no ??
       formNotifier.formData.pan_no ??
@@ -4393,7 +4954,12 @@ export function HomePage(props: Props) {
   }
 
   function readFormPanDob(): string {
+    const o = h.panExportDisplayOverride;
     const raw =
+      o?.pan_dob_for_match ??
+      o?.pan_dob ??
+      o?.dob ??
+      o?.date_of_birth ??
       formNotifier.formData.pan_dob_for_match ??
       formNotifier.formData.pan_dob ??
       formNotifier.formData.dob ??
@@ -4403,7 +4969,11 @@ export function HomePage(props: Props) {
   }
 
   function readFormPanName(): string {
+    const o = h.panExportDisplayOverride;
     const raw =
+      o?.name ??
+      o?.full_name ??
+      o?.pan_name ??
       formNotifier.formData.name ??
       formNotifier.formData.full_name ??
       formNotifier.formData.pan_name ??
@@ -4452,7 +5022,99 @@ export function HomePage(props: Props) {
     return true;
   }
 
+  /** Keep edited confirm-card values across get-context replace / empty redirects. */
+  function retainEditedConfirmStepValues(
+    submissionData: AnyMap,
+    position: string | null | undefined,
+    pageLabel: string | null | undefined,
+  ): void {
+    if (CF.isKraDetailsStep(position, pageLabel) || CF.isDigilockerStep(position, pageLabel)) {
+      const addrKeys = [
+        'kraaddress',
+        'kra_address',
+        'kra_addr',
+        'kra_full_address',
+        'aadhar_address',
+        'aadhaar_address',
+        'address',
+        'permanent_address',
+        'residential_address',
+        'full_address',
+        'user_address',
+        'correspondence_address',
+      ];
+      let best = '';
+      for (const k of addrKeys) {
+        const v = toStr(submissionData[k] ?? '').trim();
+        if (isUsableAddressText(v) && v.length >= best.length) best = v;
+      }
+      if (best.length > 0) {
+        h.addressConfirmDisplayOverride = best;
+        formNotifier.formData.kraaddress = best;
+        if (toStr(submissionData.aadhar_address ?? '').trim().length > 0) {
+          formNotifier.formData.aadhar_address = toStr(submissionData.aadhar_address).trim();
+        } else if (toStr(submissionData.aadhaar_address ?? '').trim().length > 0) {
+          formNotifier.formData.aadhaar_address = toStr(submissionData.aadhaar_address).trim();
+        }
+        debugPrint(`[HomePage] Address override kept after edit len=${best.length}`);
+      }
+    }
+
+    if (isPanKycStep(position, pageLabel) || KD.isDetailspanKycStep(position, pageLabel)) {
+      const pan = toStr(
+        submissionData.pan_number ?? submissionData.temp_pan_no ?? submissionData.pan_no ?? '',
+      )
+        .trim()
+        .toUpperCase();
+      const dob = toStr(
+        submissionData.pan_dob_for_match ??
+          submissionData.pan_dob ??
+          submissionData.dob ??
+          submissionData.date_of_birth ??
+          '',
+      ).trim();
+      const name = toStr(
+        submissionData.name ?? submissionData.full_name ?? submissionData.pan_name ?? '',
+      ).trim();
+      if (pan.length > 0 || dob.length > 0 || name.length > 0) {
+        const next = {...(h.panExportDisplayOverride ?? {})};
+        if (pan.length > 0) {
+          next.pan_number = pan;
+          next.temp_pan_no = pan;
+          next.pan_no = pan;
+          formNotifier.formData.pan_number = pan;
+        }
+        if (dob.length > 0) {
+          next.pan_dob_for_match = dob;
+          next.pan_dob = dob;
+          next.dob = dob;
+          formNotifier.formData.pan_dob_for_match = dob;
+        }
+        if (name.length > 0) {
+          next.name = name;
+          next.full_name = name;
+          next.pan_name = name;
+          formNotifier.formData.name = name;
+        }
+        h.panExportDisplayOverride = next;
+        debugPrint(
+          `[HomePage] PAN override kept after edit panLen=${pan.length} dobLen=${dob.length} nameLen=${name.length}`,
+        );
+      }
+    }
+  }
+
   function readDigilockerAddress(): string {
+    const override = (h.addressConfirmDisplayOverride ?? '').trim();
+    if (isUsableAddressText(override)) return override;
+
+    const kraKeys = [
+      'kraaddress',
+      'kra_address',
+      'kra_addr',
+      'kra_full_address',
+      'kradetails_address',
+    ];
     const keys = [
       'aadhar_address',
       'aadhaar_address',
@@ -4472,6 +5134,11 @@ export function HomePage(props: Props) {
       return isUsableAddressText(v) ? v : '';
     };
 
+    // Prefer explicit KRA / edited address over DigiLocker UIDAI blob.
+    for (const k of kraKeys) {
+      const v = pick(formNotifier.formData as AnyMap, k);
+      if (v.length > 0) return v;
+    }
     for (const k of keys) {
       const v = pick(formNotifier.formData as AnyMap, k);
       if (v.length > 0) return v;
@@ -4600,9 +5267,56 @@ export function HomePage(props: Props) {
     return /^[A-Z]{5}[0-9]{4}[A-Z]$/.test(pan.trim().toUpperCase());
   }
 
+  /** Clear DOB / name / father fields filled from a previous PAN export. */
+  function clearPanDerivedIdentityFields(): void {
+    const fieldList = (getActiveFields(store)?.fields as any[] | null | undefined) ?? [];
+    const clears: AnyMap = {};
+    const known = [
+      'pan_dob_for_match',
+      'pan_dob',
+      'dob',
+      'date_of_birth',
+      'reference_dob',
+      'name',
+      'full_name',
+      'pan_name',
+      'father_name',
+    ];
+    for (const k of known) {
+      if (toStr(formNotifier.formData[k] ?? '').trim().length > 0) clears[k] = '';
+    }
+    for (const f of fieldList) {
+      if (!isMap(f)) continue;
+      const name = toStrOrNull(f.name);
+      if (name == null || name.length === 0) continue;
+      const nl = name.toLowerCase();
+      const isPanNumber =
+        nl === 'pan_number' || nl === 'temp_pan_no' || nl === 'pan_no';
+      if (isPanNumber) continue;
+      const isDob =
+        nl.includes('dob') ||
+        nl.includes('date_of_birth') ||
+        nl.includes('birth_date') ||
+        nl === 'reference_dob';
+      const isName =
+        nl === 'name' ||
+        nl === 'full_name' ||
+        nl === 'pan_name' ||
+        (nl.endsWith('_name') && !nl.includes('pan_number'));
+      if (isDob || isName || nl.includes('father')) {
+        if (toStr(formNotifier.formData[name] ?? '').trim().length > 0) clears[name] = '';
+      }
+    }
+    if (Object.keys(clears).length === 0) return;
+    formNotifier.applyExternalFormValues(clears);
+    h.panExportDisplayOverride = null;
+    h.panExportUiEpoch += 1;
+  }
+
   /**
    * When PAN verification fields were not auto-filled (DigiLocker / get-context),
    * hit panapi export-data and fill PAN / DOB / name.
+   * Re-fetches when the user edits to a different valid PAN.
    */
   async function maybeFetchPanExportData(opts: {pan?: string | null; force?: boolean} = {}): Promise<void> {
     if (!mounted()) return;
@@ -4623,17 +5337,26 @@ export function HomePage(props: Props) {
       return;
     }
 
+    const previousPan = h.panExportLastPan;
+    const panChanged = previousPan != null && previousPan !== pan;
+    const shouldOverwrite = opts.force === true || panChanged;
+
     const dobExisting = readFormPanDob();
     const nameExisting = toStr(
       formNotifier.formData.name ?? formNotifier.formData.full_name ?? formNotifier.formData.pan_name ?? '',
     ).trim();
-    // Only call when PAN/DOB (or name) still missing — unless force.
-    if (!opts.force && dobExisting.length > 0 && nameExisting.length > 0 && readFormPanNumber().length === 10) {
+    // Same PAN already filled — skip. Different PAN (or force) always re-fetches.
+    if (!shouldOverwrite && dobExisting.length > 0 && nameExisting.length > 0 && readFormPanNumber().length === 10) {
       debugPrint('[HomePage] PAN export-data skipped — PAN/DOB/name already present');
       return;
     }
-    if (!opts.force && h.panExportLastPan === pan && dobExisting.length > 0) {
+    if (!shouldOverwrite && previousPan === pan && dobExisting.length > 0) {
       return;
+    }
+
+    if (panChanged) {
+      debugPrint(`[HomePage] PAN changed ${previousPan} → ${pan}; clearing prior DOB/name and re-fetching`);
+      clearPanDerivedIdentityFields();
     }
 
     h.panExportLoading = true;
@@ -4641,7 +5364,11 @@ export function HomePage(props: Props) {
     rerender();
     try {
       const result = await fetchPanExportData(pan);
-      if (!mounted() || result == null) return;
+      if (!mounted()) return;
+      if (result == null) {
+        if (panChanged && mounted()) rerender();
+        return;
+      }
 
       const fieldList = (getActiveFields(store)?.fields as any[] | null | undefined) ?? [];
       const updates: AnyMap = {};
@@ -4656,9 +5383,9 @@ export function HomePage(props: Props) {
         return false;
       };
 
-      const putIfEmpty = (name: string, value: string): void => {
+      const putField = (name: string, value: string): void => {
         if (value.length === 0) return;
-        if (!isEmptyFormValue(name)) return;
+        if (!shouldOverwrite && !isEmptyFormValue(name)) return;
         updates[name] = value;
       };
 
@@ -4670,9 +5397,9 @@ export function HomePage(props: Props) {
         nl === 'reference_dob';
 
       // Always write known keys (even if field list naming differs, submit body reads these).
-      putIfEmpty('pan_number', result.pan);
-      putIfEmpty('temp_pan_no', result.pan);
-      putIfEmpty('pan_no', result.pan);
+      putField('pan_number', result.pan);
+      putField('temp_pan_no', result.pan);
+      putField('pan_no', result.pan);
 
       // Date fields store ISO; UI formats to DD/MM/YYYY. Display override uses DD/MM.
       const isoDob = (result.dobIso ?? '').trim();
@@ -4685,11 +5412,11 @@ export function HomePage(props: Props) {
             })())
           : '';
       if (isoDob.length > 0) {
-        putIfEmpty('pan_dob_for_match', isoDob);
-        putIfEmpty('pan_dob', isoDob);
-        putIfEmpty('dob', isoDob);
-        putIfEmpty('date_of_birth', isoDob);
-        putIfEmpty('reference_dob', isoDob);
+        putField('pan_dob_for_match', isoDob);
+        putField('pan_dob', isoDob);
+        putField('dob', isoDob);
+        putField('date_of_birth', isoDob);
+        putField('reference_dob', isoDob);
       }
 
       const nm =
@@ -4697,12 +5424,12 @@ export function HomePage(props: Props) {
           ? result.fullName.trim().toUpperCase()
           : '';
       if (nm.length > 0) {
-        putIfEmpty('name', nm);
-        putIfEmpty('full_name', nm);
-        putIfEmpty('pan_name', nm);
+        putField('name', nm);
+        putField('full_name', nm);
+        putField('pan_name', nm);
       }
       if (result.fatherName != null && result.fatherName.trim().length > 0) {
-        putIfEmpty('father_name', result.fatherName.trim().toUpperCase());
+        putField('father_name', result.fatherName.trim().toUpperCase());
       }
 
       // Map onto whatever names this step actually uses (API field list).
@@ -4711,7 +5438,7 @@ export function HomePage(props: Props) {
         const name = toStrOrNull(f.name);
         if (name == null || name.length === 0) continue;
         const nl = name.toLowerCase();
-        if (!isEmptyFormValue(name)) continue;
+        if (!shouldOverwrite && !isEmptyFormValue(name)) continue;
 
         if (
           result.pan.length > 0 &&
@@ -4748,7 +5475,10 @@ export function HomePage(props: Props) {
       formNotifier.applyExternalFormValues(updates);
 
       // Display override: DOB as DD/MM/YYYY for the text box; other fields as stored.
-      const displayMap: Record<string, string> = {...(h.panExportDisplayOverride ?? {})};
+      // Fresh map on PAN change so previous PAN's DOB/name labels do not linger.
+      const displayMap: Record<string, string> = shouldOverwrite
+        ? {}
+        : {...(h.panExportDisplayOverride ?? {})};
       for (const [k, v] of Object.entries(updates)) {
         const kl = k.toLowerCase();
         if (isDobFieldName(kl) && !kl.includes('format') && uiDob.length > 0) {
@@ -4939,6 +5669,7 @@ export function HomePage(props: Props) {
         }
       }
 
+      await KycAPI.clearJourneySession(widget.company, widget.workflowName);
       await StorageService.clearAll();
       debugPrint('[HomePage] Tokens cleared');
       clearAuthenticatedStepCache();
@@ -4948,6 +5679,12 @@ export function HomePage(props: Props) {
       h.isAuthenticated = false;
       h.persistedMobileDigitsForOtp = null;
       h.persistedEmailForOtp = null;
+      h.addressConfirmDisplayOverride = null;
+      h.addressConfirmEditMode = false;
+      h.digilockerConfirmEditMode = false;
+      h.panConfirmEditMode = false;
+      h.panExportDisplayOverride = null;
+      h.postSubmitContextPending = false;
       formNotifier.resetForm();
 
       const s = store;
@@ -5088,7 +5825,9 @@ export function HomePage(props: Props) {
     s: AppStore,
     opts: {message: string; onRetry?: (() => void) | null; centerVertically?: boolean},
   ): React.ReactElement {
-    const retryDisabled = h.refreshLoading || h.loadWorkflowActive;
+    // Visual busy only — never permanently disable. Stuck refreshLoading/loadWorkflowActive
+    // used to set onPress=null forever after an unmounted load finished.
+    const retryBusy = h.refreshLoading || h.loadWorkflowActive;
     return (
       <View style={opts.centerVertically ? {flex: 1, alignItems: 'center', justifyContent: 'center'} : {alignItems: 'center'}}>
         <View style={{paddingHorizontal: 32, alignItems: 'center'}}>
@@ -5102,25 +5841,27 @@ export function HomePage(props: Props) {
             paddingHorizontal={32}
             paddingVertical={14}
             borderRadius={10}
-            onPress={
-              retryDisabled
-                ? null
-                : () => {
-                    s.clearAuthError();
-                    setState(() => {
-                      h.webViewReturnError = null;
-                    });
-                    if (opts.onRetry != null) {
-                      opts.onRetry();
-                    } else {
-                      void loadWorkflow();
-                    }
-                  }
-            }>
+            onPress={() => {
+              // Force-unstick guards so a second tap always starts a real reload.
+              h.refreshLoading = false;
+              setState(() => {
+                h.webViewReturnError = null;
+              });
+              if (opts.onRetry != null) {
+                void opts.onRetry();
+              } else {
+                s.clearLoadErrors();
+                void loadWorkflow({force: true});
+              }
+            }}>
             <View style={{flexDirection: 'row', alignItems: 'center'}}>
-              <MaterialIcon name="refresh_rounded" size={18} color={retryDisabled ? 'rgba(29,27,32,0.38)' : '#FFFFFF'} />
+              {retryBusy ? (
+                <Spinner size={18} strokeWidth={2} color="#FFFFFF" />
+              ) : (
+                <MaterialIcon name="refresh_rounded" size={18} color="#FFFFFF" />
+              )}
               <View style={{width: 8}} />
-              <Text style={{fontSize: 15, fontWeight: '600', color: retryDisabled ? 'rgba(29,27,32,0.38)' : '#FFFFFF'}}>
+              <Text style={{fontSize: 15, fontWeight: '600', color: '#FFFFFF'}}>
                 Try Again
               </Text>
             </View>
@@ -5157,12 +5898,14 @@ export function HomePage(props: Props) {
       centerVertically: true,
       message: friendlyApiErrorMessage(h.webViewReturnError),
       onRetry: () => {
+        s.clearLoadErrors();
         setState(() => {
           h.returnFlowMessage = 'Loading your next step...';
           h.webViewReturnError = null;
           h.rpdSuccessReopenDone = false;
+          h.refreshLoading = false;
         });
-        void loadWorkflow();
+        void loadWorkflow({force: true});
       },
     });
   }
@@ -6519,9 +7262,13 @@ export function HomePage(props: Props) {
     const fatcaBlocksSubmit =
       isPersonalDetailsStep(position, pageLabel) &&
       (h.fatcaTaxResidencyMustPickNo || fatcaTaxResidencyYesFields(fieldList).length > 0);
+    const panStepFetching =
+      (isPanKycStep(position, pageLabel) || KD.isDetailspanKycStep(position, pageLabel)) &&
+      h.panExportLoading;
     const submitCtaDisabled =
       h.submitLoading ||
       h.ssoInProgress ||
+      panStepFetching ||
       fatcaBlocksSubmit ||
       isSendOtpDisabled(position, pageLabel) ||
       nomineeBlocksSubmit;
@@ -6649,11 +7396,7 @@ export function HomePage(props: Props) {
                         ? null
                         : () => {
                             debugPrint(`[HomePage] Segments Continue clicked! isAuth=${isAuth}`);
-                            if (isAuth) {
-                              void handleCommonSubmit(false);
-                            } else {
-                              void handleSubmit(false);
-                            }
+                            submitPrimaryAction({isAuth, position, pageLabel});
                           }
                     }
                   />
@@ -6816,7 +7559,7 @@ export function HomePage(props: Props) {
                       canShowDigilockerAddressConfirm(position, pageLabel) ? 'No, Edit' : 'No, Edit PAN'
                     }
                     onPress={
-                      h.submitLoading
+                      h.submitLoading || panStepFetching
                         ? null
                         : () => {
                             if (canShowDigilockerAddressConfirm(position, pageLabel)) {
@@ -6827,7 +7570,9 @@ export function HomePage(props: Props) {
                               h.addressConfirmEditMode = true;
                               h.digilockerConfirmEditMode = true;
                             } else {
+                              // Allow a different PAN to re-trigger export-data after edit.
                               h.panConfirmEditMode = true;
+                              h.panExportLastPan = readFormPanNumber() || null;
                             }
                             rerender();
                           }
@@ -6841,8 +7586,8 @@ export function HomePage(props: Props) {
                     minHeight={50}
                     paddingVertical={13}
                     borderRadius={10}
-                    loading={h.submitLoading && !h.ssoInProgress}
-                    loadingLabel="Processing..."
+                    loading={(h.submitLoading && !h.ssoInProgress) || panStepFetching}
+                    loadingLabel={panStepFetching ? 'Fetching details...' : 'Processing...'}
                     label="Yes, Confirm"
                     backgroundColor={submitCtaDisabled ? KycTheme.buttonDisabledPurple : KycTheme.primary}
                     disabledBackgroundColor={KycTheme.buttonDisabledPurple}
@@ -6861,11 +7606,7 @@ export function HomePage(props: Props) {
                             } else {
                               debugPrint('[HomePage] PAN Yes Confirm clicked');
                             }
-                            if (isAuth) {
-                              void handleCommonSubmit(false);
-                            } else {
-                              void handleSubmit(false);
-                            }
+                            submitPrimaryAction({isAuth, position, pageLabel});
                           }
                     }
                   />
@@ -6881,10 +7622,10 @@ export function HomePage(props: Props) {
                 paddingVertical={16}
                 paddingHorizontal={20}
                 borderRadius={12}
-                trailingArrow={!submitCtaDisabled}
+                trailingArrow={!submitCtaDisabled && !panStepFetching}
                 arrowColor={KycTheme.brandAccent}
-                loading={h.submitLoading && !h.ssoInProgress}
-                loadingLabel="Processing..."
+                loading={(h.submitLoading && !h.ssoInProgress) || panStepFetching}
+                loadingLabel={panStepFetching ? 'Fetching details...' : 'Processing...'}
                 label={primarySubmitLabel({isMobileStep, isEmailStep, submitButton})}
                 backgroundColor={
                   submitCtaDisabled ? KycTheme.buttonDisabledPurple : KycTheme.primary
@@ -6895,14 +7636,14 @@ export function HomePage(props: Props) {
                     ? null
                     : () => {
                         debugPrint(`[HomePage] Submit button clicked! isAuth=${isAuth}, position=${position}`);
-                        if (isAuth) {
-                          if (enforceFatcaTaxResidencyNoOnSubmit({position, pageLabel, fieldList})) {
-                            return;
-                          }
-                          void handleCommonSubmit(false);
-                        } else {
-                          void handleSubmit(false);
+                        if (
+                          isAuth &&
+                          !isMobileLoginSendOtpStep(position, pageLabel) &&
+                          enforceFatcaTaxResidencyNoOnSubmit({position, pageLabel, fieldList})
+                        ) {
+                          return;
                         }
+                        submitPrimaryAction({isAuth, position, pageLabel});
                       }
                 }
               />
@@ -6934,14 +7675,14 @@ export function HomePage(props: Props) {
                     h.submitLoading || fatcaBlocksSubmit
                       ? null
                       : () => {
-                          if (isAuth) {
-                            if (enforceFatcaTaxResidencyNoOnSubmit({position, pageLabel, fieldList})) {
-                              return;
-                            }
-                            void handleCommonSubmit(true);
-                          } else {
-                            void handleSubmit(true);
+                          if (
+                            isAuth &&
+                            !isMobileLoginSendOtpStep(position, pageLabel) &&
+                            enforceFatcaTaxResidencyNoOnSubmit({position, pageLabel, fieldList})
+                          ) {
+                            return;
                           }
+                          submitPrimaryAction({isAuth, position, pageLabel, skipValidation: true});
                         }
                   }
                 />
@@ -8109,8 +8850,8 @@ export function HomePage(props: Props) {
     });
 
     // --- Stepper UI (hidden temporarily) ---
-    // Re-enable showStepper + stepperWidget when bringing the stepper back.
-    const showStepper = false;
+    // Re-enable kShowKycStepper + stepperWidget when bringing the stepper back.
+    const showStepper = kShowKycStepper;
     // Placeholder so existing showStepper branches compile while stepper is off.
     const stepperWidget = <View />;
 
@@ -8195,6 +8936,10 @@ export function HomePage(props: Props) {
         store: s,
         message: s.error,
         isAuthenticated,
+        onRetry: () => {
+          s.clearLoadErrors();
+          void loadWorkflow({force: true});
+        },
       });
     }
 
@@ -8231,21 +8976,24 @@ export function HomePage(props: Props) {
           message: s.hasPdfDocumentEncryptedContextError ? kPdfDocumentEncryptedUserMessage : s.errorWithAuth,
           isAuthenticated,
           onRetry: async () => {
-            if (s.hasPdfDocumentEncryptedContextError && !isMap(s.fieldsWithAuth)) {
+            // Capture before clearLoadErrors — status/body drive these flags.
+            const pdfEncryptedStuck =
+              s.hasPdfDocumentEncryptedContextError && !isMap(s.fieldsWithAuth);
+            const invalidSession = s.invalidUserSession;
+            s.clearLoadErrors();
+
+            if (pdfEncryptedStuck) {
               // Stuck session after encrypted PDF with no step context —
               // reset auth so user can continue from a clean upload journey.
               await StorageService.clearAuthTokens();
-              s.clearAuthError();
-              if (mounted()) await loadWorkflow();
+              if (mounted()) await loadWorkflow({force: true});
               return;
             }
-            if (s.invalidUserSession) {
-              const ssoOk = await recoverInvalidSessionViaSso(s);
-              if (ssoOk && mounted()) {
-                await loadWorkflow();
-              }
+            if (invalidSession) {
+              await recoverInvalidSessionViaSso(s, {force: true});
+              if (mounted()) await loadWorkflow({force: true});
             } else {
-              await loadWorkflow();
+              await loadWorkflow({force: true});
             }
           },
         });
@@ -8322,10 +9070,17 @@ export function HomePage(props: Props) {
       pageTitle = 'Confirm your address';
       pageSubtitle = null;
     } else {
-      if (!isPanKycStep(rawPosition, rawPageLabel) && !KD.isDetailspanKycStep(rawPosition, rawPageLabel)) {
+      // get-context redirect often returns empty position while cached page is still
+      // the previous confirm step — only clear edit mode on a real next position.
+      const hasRealPosition = rawPosition != null && rawPosition.length > 0;
+      if (
+        hasRealPosition &&
+        !isPanKycStep(rawPosition, rawPageLabel) &&
+        !KD.isDetailspanKycStep(rawPosition, rawPageLabel)
+      ) {
         if (h.panConfirmEditMode) h.panConfirmEditMode = false;
       }
-      if (!isAddressConfirmStep(rawPosition, rawPageLabel)) {
+      if (hasRealPosition && !isAddressConfirmStep(rawPosition, rawPageLabel)) {
         if (h.digilockerConfirmEditMode) h.digilockerConfirmEditMode = false;
         if (h.addressConfirmEditMode) h.addressConfirmEditMode = false;
       }

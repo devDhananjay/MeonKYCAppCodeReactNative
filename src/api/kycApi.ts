@@ -1,4 +1,3 @@
-import CookieManager from '@react-native-cookies/cookies';
 import {EnvConfig} from '../config/env';
 import {StorageService} from '../services/storageService';
 import {debugPrint} from '../utils/debug';
@@ -9,7 +8,6 @@ import {
   encodeComponent,
   httpGet,
   journeyTokenFromSetCookie,
-  sessionIdFromSetCookie,
 } from './http';
 import {BaseAPI} from './baseApi';
 
@@ -68,10 +66,14 @@ export const KycAPI = {
     urlWorkflowName: string,
     dataToSend: any,
     headers: Record<string, string>,
+    opts: {timeoutMs?: number} = {},
   ): Promise<HttpResponse> {
+    // Send OTP must not sit on a hung socket for 30s after SMS already went out.
     return ApiClient.post(`/api/get-user/${urlCompany}/${urlWorkflowName}`, {
       body: toBody(dataToSend),
       headers,
+      timeoutMs: opts.timeoutMs ?? 18_000,
+      omitCredentials: true,
     });
   },
 
@@ -111,57 +113,29 @@ export const KycAPI = {
     });
   },
 
-  /** Drop stale journey/session cookies + stored JWT (overlap / expired / fresh Send OTP). */
-  async clearJourneySession(company?: string, workflowName?: string): Promise<void> {
-    const origin = EnvConfig.baseUrl.replace(/\/$/, '');
-    const cookieNames = ['journey_access_token', 'session_id', 'session'];
-    const urls = [origin];
-    if (company != null && workflowName != null) {
-      urls.push(`${origin}/${company}/${workflowName}`);
+  /**
+   * Clear stored JWT(s). Cookie/session jar is unused — auth is Bearer token only.
+   * `clearAllCookies` kept for call-site compat and ignored.
+   */
+  async clearJourneySession(
+    _company?: string,
+    _workflowName?: string,
+    opts: {keepAuthTokens?: boolean; clearAllCookies?: boolean} = {},
+  ): Promise<void> {
+    if (!opts.keepAuthTokens) {
+      await StorageService.clearAuthTokens();
     }
-    for (const url of urls) {
-      for (const name of cookieNames) {
-        try {
-          await CookieManager.clearByName(url, name);
-        } catch (_) {
-          // ignore
-        }
-      }
-    }
-    StorageService.setJourneySessionId(null);
-    await StorageService.clearAuthTokens();
   },
 
   /**
-   * Bootstrap web journey cookie by loading `/{company}/{workflow}` (same as browser first paint),
-   * then return `journey_access_token` and store Flask `session_id` for kyc_post.
+   * Bootstrap journey JWT by loading `/{company}/{workflow}` (same as browser first paint),
+   * then store `journey_access_token` for Bearer auth. No session cookies.
    */
   async bootstrapJourneyAccessToken(company: string, workflowName: string): Promise<string | null> {
     const origin = EnvConfig.baseUrl.replace(/\/$/, '');
     const path = `/${company}/${workflowName}`;
     const url = `${origin}${path}`;
     debugPrint(`[KycAPI] bootstrapJourney GET ${url}`);
-    StorageService.setJourneySessionId(null);
-    try {
-      await CookieManager.clearByName(origin, 'journey_access_token');
-    } catch (_) {
-      // ignore
-    }
-    try {
-      await CookieManager.clearByName(origin, 'session_id');
-    } catch (_) {
-      // ignore
-    }
-    try {
-      await CookieManager.clearByName(url, 'journey_access_token');
-    } catch (_) {
-      // ignore
-    }
-    try {
-      await CookieManager.clearByName(url, 'session_id');
-    } catch (_) {
-      // ignore
-    }
     const res = await httpGet(url, {
       headers: {
         Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -169,23 +143,10 @@ export const KycAPI = {
         Pragma: 'no-cache',
       },
       timeoutMs: BaseAPI.requestTimeout,
+      omitCredentials: true,
     });
     const setCookie = setCookieHeaderValue(res.headers);
     let token = journeyTokenFromSetCookie(setCookie);
-    let sessionId = sessionIdFromSetCookie(setCookie);
-    if (token == null || token.length === 0 || sessionId == null || sessionId.length === 0) {
-      try {
-        const cookies = await CookieManager.get(origin);
-        if ((token == null || token.length === 0) && cookies?.journey_access_token?.value) {
-          token = cookies.journey_access_token.value;
-        }
-        if ((sessionId == null || sessionId.length === 0) && cookies?.session_id?.value) {
-          sessionId = cookies.session_id.value;
-        }
-      } catch (e) {
-        debugPrint(`[KycAPI] CookieManager.get failed: ${e}`);
-      }
-    }
     if ((token == null || token.length === 0) && res.body.length > 0) {
       const patterns = [
         /id=["']access_token["']\s+value=["']([^"']+)["']/i,
@@ -202,50 +163,21 @@ export const KycAPI = {
       }
     }
     if (token != null && token.length > 0) {
-      debugPrint(
-        `[KycAPI] bootstrapJourney tokenLen=${token.length} sessionIdLen=${sessionId?.length ?? 0}`,
-      );
-      if (sessionId != null && sessionId.length > 0) {
-        StorageService.setJourneySessionId(sessionId);
-        try {
-          await CookieManager.set(origin, {
-            name: 'session_id',
-            value: sessionId,
-            path: '/',
-            secure: true,
-          });
-        } catch (_) {
-          // ignore
-        }
-      } else {
-        debugPrint(
-          '[KycAPI] bootstrapJourney WARNING: no session_id in Set-Cookie — kyc_post may fail as expired',
-        );
-      }
-      try {
-        await CookieManager.set(origin, {
-          name: 'journey_access_token',
-          value: token,
-          path: '/',
-          secure: true,
-        });
-      } catch (_) {
-        // ignore
-      }
+      debugPrint(`[KycAPI] bootstrapJourney tokenLen=${token.length}`);
       await StorageService.setAccessToken(token);
       return token;
     }
     debugPrint(
       `[KycAPI] bootstrapJourney FAILED status=${res.statusCode} headerKeys=${JSON.stringify(
         Object.keys(res.headers),
-      )} set-cookie=${setCookie ?? '(none)'} bodyHead=${res.body.substring(0, 180)}`,
+      )} set-cookie=${setCookie != null ? '(present)' : '(none)'} bodyHead=${res.body.substring(0, 180)}`,
     );
     return null;
   },
 
   /**
    * Web SaveData('mobile') — this is what actually triggers SMS on STOCKART:
-   * `POST /{company}/{workflow}/kyc_post/mobile{step}` with journey cookie.
+   * `POST /{company}/{workflow}/kyc_post/mobile{step}` with Bearer JWT.
    */
   async submitMobileKycPostWeb(opts: {
     company: string;
@@ -360,6 +292,10 @@ export const KycAPI = {
     // Admin stepper workflow API (used only for step labels)
     // Backend route (from curl): /kycadmin_getWorkflow/{workflowName}/{workflowId}
     // "company" arg here is actually workflowName (e.g. bp_flow)
-    return ApiClient.post(`/kycadmin_getWorkflow/${company}/${workflowId}`, {body: {}});
+    // Short timeout — this must never block the main KYC loader.
+    return ApiClient.post(`/kycadmin_getWorkflow/${company}/${workflowId}`, {
+      body: {},
+      timeoutMs: BaseAPI.stepperTimeout,
+    });
   },
 };

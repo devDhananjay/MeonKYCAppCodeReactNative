@@ -3,7 +3,7 @@ import * as Keychain from 'react-native-keychain';
 import {debugPrint} from '../utils/debug';
 
 /**
- * Manages tokens and cookies equivalent to js-cookie in React.
+ * Manages JWT access/refresh tokens.
  * Secure items live in the OS keychain/keystore (flutter_secure_storage
  * equivalent); the "has run before" flag lives in AsyncStorage
  * (shared_preferences equivalent).
@@ -37,8 +37,6 @@ const SECURE_WRITE_TIMEOUT_MS = 2500;
 
 let memoryAccessToken: string | null = null;
 let memoryRefreshToken: string | null = null;
-/** Flask `session_id` cookie from journey bootstrap (not inside the JWT). */
-let memoryJourneySessionId: string | null = null;
 
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -105,7 +103,6 @@ async function secureDeleteAll(): Promise<void> {
 function clearMemoryTokens(): void {
   memoryAccessToken = null;
   memoryRefreshToken = null;
-  memoryJourneySessionId = null;
 }
 
 // Process-lifetime SSO switch:
@@ -135,7 +132,7 @@ export const StorageService = {
 
   /**
    * When EnvConfig company/workflow changes (e.g. STOCKART → onefc), wipe
-   * leftover JWT/session so get-context / cookies do not target the old tenant.
+   * leftover JWT so get-context does not target the old tenant.
    */
   async clearAuthIfEnvRouteChanged(company: string, workflow: string): Promise<void> {
     const next = `${company.trim().toLowerCase()}/${workflow.trim().toLowerCase()}`;
@@ -179,18 +176,6 @@ export const StorageService = {
   async setRefreshToken(token: string): Promise<void> {
     memoryRefreshToken = token.length > 0 ? token : null;
     await secureWrite(KEY_REFRESH_TOKEN, token);
-  },
-
-  /** Sync read of Flask journey `session_id` cookie (set during bootstrap). */
-  getJourneySessionId(): string | null {
-    return memoryJourneySessionId != null && memoryJourneySessionId.length > 0
-      ? memoryJourneySessionId
-      : null;
-  },
-
-  setJourneySessionId(sessionId: string | null): void {
-    memoryJourneySessionId =
-      sessionId != null && sessionId.length > 0 ? sessionId : null;
   },
 
   setAuthSuccess(value: string): Promise<void> {

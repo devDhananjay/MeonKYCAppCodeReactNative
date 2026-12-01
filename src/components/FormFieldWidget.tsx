@@ -723,7 +723,26 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
   const onInputBlur = () => {
     focusedRef.current = false;
     setFocused(false);
-    if (usesDdMmYyyyManualEntry) commitDdMmYyyyToFormData();
+    if (usesDdMmYyyyManualEntry) {
+      commitDdMmYyyyToFormData();
+      return;
+    }
+    // Notify parent (PAN export-data, IFSC lookup, field validation, etc.).
+    propsRef.current.onBlur?.(propsRef.current.name);
+  };
+
+  const isCompleteIndianPan = (raw: string): boolean =>
+    /^[A-Z]{5}[0-9]{4}[A-Z]$/.test(raw.trim().toUpperCase());
+
+  /** When PAN hits 10 valid chars, notify parent immediately (don't wait for keyboard Done). */
+  const notifyPanCompleteIfNeeded = (filtered: string) => {
+    if (!isPanField || !isCompleteIndianPan(filtered)) return;
+    const p = propsRef.current;
+    // Defer so formData from onChange is committed before HomePage blur/fetch handlers run.
+    setTimeout(() => {
+      if (!mountedRef.current) return;
+      p.onBlur?.(p.name);
+    }, 0);
   };
 
   // ---------------------------------------------------------------- file handling
@@ -1205,9 +1224,15 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
                 if (!textNeedsGrow(f, cpl)) setMeasuredInputHeight(0);
                 setText(f);
                 onChange(name, f);
+                notifyPanCompleteIfNeeded(f);
               }}
               onFocus={onInputFocus}
               onBlur={onInputBlur}
+              onSubmitEditing={() => {
+                if (isPanField) propsRef.current.onBlur?.(propsRef.current.name);
+              }}
+              returnKeyType={isPanField ? 'done' : undefined}
+              blurOnSubmit={isPanField ? true : undefined}
               placeholder={isMobileField ? 'Enter mobile number' : fieldPlaceholder}
               placeholderTextColor={isPanWeb ? '#A59BC8' : KycTheme.input.hintColor}
               keyboardType={isMobileField || isTradingExperienceField ? 'number-pad' : 'default'}

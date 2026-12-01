@@ -126,35 +126,15 @@ export class ConditionalFormNotifier extends ChangeNotifier {
     const {fieldsWithAuth} = options;
     const replaceFormData = options.replaceFormData ?? false;
     if (replaceFormData) {
-      // Keep identity fields across steps so nominee Yes can autofill father's name (web parity).
-      const preserveKeys = [
-        'aadhar_fathername',
-        'aadhaar_fathername',
-        'aadhar_father_name',
-        'aadhaar_father_name',
-        'fathers_name',
-        'father_name',
-        'father',
-        'fathername',
-        'mothers_name',
-        'mother_name',
-        'mother',
-        'mothername',
-        'nominee1_name',
-        'nominee_1_name',
-        'pan_number',
-        'temp_pan_no',
-        'pan_no',
-        'email',
-        'email_id',
-        'mobile_number',
-        'mobile',
-        'phone',
-      ];
+      // Keep non-empty scalar values across get-context replace.
+      // Redirect responses often return empty fields — wiping to a tiny allowlist made
+      // edited KRA/PAN/DigiLocker values look "unsaved" on the confirm card.
+      // Objects/files are dropped; API seed below fills missing keys for the new step.
       const preserved: AnyMap = {};
-      for (const key of preserveKeys) {
-        const v = this.formData[key];
-        if (v != null && toStr(v).trim().length > 0) preserved[key] = v;
+      for (const [key, v] of Object.entries(this.formData)) {
+        if (v == null || typeof v === 'object') continue;
+        if (toStr(v).trim().length === 0) continue;
+        preserved[key] = v;
       }
       clearLockedPriorNomineeAllocatedPercent();
       this.formData = preserved;
@@ -162,7 +142,11 @@ export class ConditionalFormNotifier extends ChangeNotifier {
       this.validationToastMessage = null;
       this.fieldVisibility = {};
       this.fieldEditable = {};
-      clearUserAddressCache();
+      // Do not clear address cache on empty-field redirects — keep last known address
+      // for confirm UI / nominee copy until a real next step reseeds.
+      if (fields != null && fields.length > 0) {
+        clearUserAddressCache();
+      }
       this._lastStableAddNomineeRefreshKey = null;
     }
     const fieldsChanged =

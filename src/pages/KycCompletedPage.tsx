@@ -3,6 +3,7 @@ import {StatusBar, Text, View} from 'react-native';
 import {KycLayout} from '../components/KycLayout';
 import {MaterialIcon} from '../components/MaterialIcon';
 import {ElevatedButton} from '../components/MaterialButtons';
+import {KycAPI} from '../api/kycApi';
 import {EnvConfig} from '../config/env';
 import {goTo} from '../navigation/router';
 import {StorageService} from '../services/storageService';
@@ -76,6 +77,8 @@ export function KycCompletedPage({company: widgetCompany, workflowName: widgetWo
   }
 
   async function backToHome(): Promise<void> {
+    // Clear journey cookies too — otherwise next open hits "session running elsewhere".
+    await KycAPI.clearJourneySession(widgetCompany, widgetWorkflow);
     await StorageService.clearAll();
     StorageService.setSsoAutoLoginEnabled(true);
     if (!mountedRef.current) return;

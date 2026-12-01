@@ -1,4 +1,9 @@
 import {EnvConfig} from '../config/env';
+import {
+  accessTokenNeedsRefresh,
+  extractAuthTokensFromBody,
+  persistAuthTokens,
+} from '../services/authSession';
 import {StorageService} from '../services/storageService';
 import {debugPrint} from '../utils/debug';
 import {Fluttertoast} from '../utils/toast';
@@ -6,114 +11,159 @@ import {BaseAPI} from './baseApi';
 import {HttpResponse, httpPost} from './http';
 
 let isRefreshing = false;
-const onRefreshComplete: Array<() => void> = [];
+const onRefreshComplete: Array<(ok: boolean) => void> = [];
 
-function waitForRefresh(): Promise<void> {
-  return new Promise<void>(resolve => {
-    onRefreshComplete.push(() => resolve());
+function waitForRefresh(): Promise<boolean> {
+  return new Promise<boolean>(resolve => {
+    onRefreshComplete.push(ok => resolve(ok));
   });
 }
 
-async function refreshToken(): Promise<boolean> {
+function finishRefreshWaiters(ok: boolean): void {
+  for (const cb of onRefreshComplete) cb(ok);
+  onRefreshComplete.length = 0;
+}
+
+type RefreshResult = 'ok' | 'rejected' | 'unavailable';
+
+/**
+ * Call `/api/user/refresh` with the stored refresh JWT.
+ * - ok: new access token stored
+ * - rejected: refresh token invalid (401/403)
+ * - unavailable: no refresh token, network/5xx, or bad body — keep session
+ */
+async function refreshToken(): Promise<RefreshResult> {
   const refresh = await StorageService.getRefreshToken();
   if (refresh == null || refresh.length === 0) {
     debugPrint('[ApiInterceptor] No refresh token in storage - cannot refresh');
-    return false;
+    return 'unavailable';
   }
 
   const url = `${EnvConfig.baseUrl}/api/user/refresh`;
   debugPrint(`[ApiInterceptor] Calling refresh API: ${url}`);
-  const res = await httpPost(url, {
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${refresh}`,
-    },
-    timeoutMs: BaseAPI.requestTimeout,
-  });
+  let res: HttpResponse;
+  try {
+    res = await httpPost(url, {
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${refresh}`,
+      },
+      timeoutMs: BaseAPI.requestTimeout,
+      omitCredentials: true,
+    });
+  } catch (e) {
+    debugPrint(`[ApiInterceptor] Refresh network error (keeping session): ${e}`);
+    return 'unavailable';
+  }
 
   debugPrint(`[ApiInterceptor] Refresh API response: ${res.statusCode}`);
   debugPrint(`[ApiInterceptor] Refresh response body:\n${res.body}`);
+
+  if (res.statusCode === 401 || res.statusCode === 403) {
+    debugPrint('[ApiInterceptor] Refresh token rejected by server');
+    return 'rejected';
+  }
   if (res.statusCode !== 200 && res.statusCode !== 201) {
-    debugPrint(`[ApiInterceptor] Refresh failed status=${res.statusCode}`);
-    return false;
+    debugPrint(`[ApiInterceptor] Refresh failed status=${res.statusCode} (keeping session)`);
+    return 'unavailable';
   }
 
-  let data: Record<string, any> | null = null;
-  try {
-    const parsed = JSON.parse(res.body);
-    data = parsed && typeof parsed === 'object' ? parsed : null;
-  } catch (e) {
-    debugPrint(`[ApiInterceptor] Refresh response parse error: ${e}`);
-    return false;
-  }
-
-  // Support both "access_token" and "token" keys
-  const asStr = (v: unknown): string | null => (typeof v === 'string' ? v : null);
-  const accessToken = asStr(data?.access_token) ?? asStr(data?.token);
-  const newRefresh = asStr(data?.refresh_token) ?? asStr(data?.refresh);
-
-  if (accessToken != null && accessToken.length > 0) {
-    await StorageService.setAccessToken(accessToken);
-    if (newRefresh != null && newRefresh.length > 0) {
-      await StorageService.setRefreshToken(newRefresh);
-    }
+  const pair = extractAuthTokensFromBody(res.body);
+  if (pair.accessToken != null && pair.accessToken.length > 0) {
+    await persistAuthTokens({
+      accessToken: pair.accessToken,
+      refreshToken: pair.refreshToken,
+    });
     debugPrint('[ApiInterceptor] New access token stored successfully');
-    return true;
+    return 'ok';
   }
   debugPrint('[ApiInterceptor] Refresh response missing access_token/token');
-  return false;
+  return 'unavailable';
+}
+
+/**
+ * Refresh access JWT when missing/near-expiry.
+ * Returns true when an access token is usable afterwards.
+ */
+export async function ensureFreshAccessToken(opts: {force?: boolean} = {}): Promise<boolean> {
+  const access = await StorageService.getAccessToken();
+  const refresh = await StorageService.getRefreshToken();
+  if (refresh == null || refresh.length === 0) {
+    return access != null && access.length > 0;
+  }
+  if (!opts.force && access != null && !accessTokenNeedsRefresh(access)) {
+    return true;
+  }
+  if (isRefreshing) {
+    return waitForRefresh();
+  }
+  isRefreshing = true;
+  try {
+    const result = await refreshToken();
+    const ok = result === 'ok';
+    finishRefreshWaiters(ok);
+    if (result === 'rejected') {
+      // Refresh JWT itself is dead — only then force re-login.
+      debugPrint('[ApiInterceptor] Refresh rejected — clearing tokens');
+      await StorageService.clearAll();
+      Fluttertoast.showToast({
+        msg: 'Session expired. Please sign in again.',
+        gravity: 'TOP',
+      });
+      return false;
+    }
+    if (ok) return true;
+    return access != null && access.length > 0;
+  } finally {
+    isRefreshing = false;
+  }
 }
 
 export const ApiInterceptor = {
+  ensureFreshAccessToken,
+
   async request(fn: () => Promise<HttpResponse>): Promise<HttpResponse> {
+    try {
+      await ensureFreshAccessToken();
+    } catch (e) {
+      debugPrint(`[ApiInterceptor] proactive refresh skipped: ${e}`);
+    }
+
     let response = await fn();
     debugPrint(`[ApiInterceptor] Response status: ${response.statusCode}`);
     if (response.statusCode === 401 || response.statusCode === 422) {
       debugPrint('[ApiInterceptor] 401/422 - token expired or invalid, attempting refresh');
       if (isRefreshing) {
         debugPrint('[ApiInterceptor] Refresh already in progress - waiting then retrying');
-        await waitForRefresh();
-        return fn();
+        const ok = await waitForRefresh();
+        if (ok) return fn();
+        return response;
       }
       isRefreshing = true;
       try {
-        const refreshed = await refreshToken();
-        if (refreshed) {
+        const result = await refreshToken();
+        finishRefreshWaiters(result === 'ok');
+        if (result === 'ok') {
           debugPrint('[ApiInterceptor] Refresh success - retrying original request with new token');
           response = await fn();
           debugPrint(`[ApiInterceptor] Retry response status: ${response.statusCode}`);
-        } else {
-          // Pre-login / journey-only JWT has no refresh token. Clearing storage here
-          // wipes the journey cookie mid Send-OTP and surfaces a fake session-expired error.
-          const hadRefresh = await StorageService.getRefreshToken();
-          if (hadRefresh != null && hadRefresh.length > 0) {
-            debugPrint('[ApiInterceptor] Refresh failed - clearing session');
-            await StorageService.clearAll();
-            Fluttertoast.showToast({
-              msg: 'Session expired. Please sign in again.',
-              gravity: 'TOP',
-            });
-          } else {
-            debugPrint(
-              '[ApiInterceptor] Refresh failed with no refresh token — leaving journey/session intact for caller',
-            );
-          }
-        }
-      } catch (e) {
-        debugPrint(`[ApiInterceptor] Refresh exception: ${e}`);
-        const hadRefresh = await StorageService.getRefreshToken();
-        if (hadRefresh != null && hadRefresh.length > 0) {
+        } else if (result === 'rejected') {
+          debugPrint('[ApiInterceptor] Refresh rejected - clearing session');
           await StorageService.clearAll();
           Fluttertoast.showToast({
             msg: 'Session expired. Please sign in again.',
             gravity: 'TOP',
           });
+        } else {
+          debugPrint(
+            '[ApiInterceptor] Refresh unavailable — keeping session (no logout on transient fail)',
+          );
         }
-        throw e;
+      } catch (e) {
+        debugPrint(`[ApiInterceptor] Refresh exception (keeping session): ${e}`);
+        finishRefreshWaiters(false);
       } finally {
         isRefreshing = false;
-        for (const cb of onRefreshComplete) cb();
-        onRefreshComplete.length = 0;
       }
     }
     return response;

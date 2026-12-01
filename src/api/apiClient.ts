@@ -32,7 +32,12 @@ class ApiClientClass {
 
   post(
     path: string,
-    options: {body?: any; headers?: Record<string, string>} = {},
+    options: {
+      body?: any;
+      headers?: Record<string, string>;
+      timeoutMs?: number;
+      omitCredentials?: boolean;
+    } = {},
   ): Promise<HttpResponse> {
     return ApiInterceptor.request(() => BaseAPI.post(path, options));
   }
@@ -66,14 +71,9 @@ class ApiClientClass {
         request.headers.Authorization = `Bearer ${token}`;
         const csrf = BaseAPI.csrfFromJwtAccessToken(token);
         if (csrf != null) request.headers['X-CSRF-TOKEN'] = csrf;
-        const cookieParts = [`journey_access_token=${token}`];
-        const sessionId =
-          StorageService.getJourneySessionId() ??
-          BaseAPI.sessionIdFromJwtAccessToken(token);
-        if (sessionId != null) cookieParts.push(`session_id=${sessionId}`);
-        request.headers.Cookie = cookieParts.join('; ');
+        delete request.headers.Cookie;
         debugPrint(
-          `[API MULTIPART] Authorization header set (token length: ${token.length}, sessionId=${sessionId != null})`,
+          `[API MULTIPART] Authorization header set (token length: ${token.length})`,
         );
       } else {
         debugPrint('[API MULTIPART] WARNING: No access token in storage');

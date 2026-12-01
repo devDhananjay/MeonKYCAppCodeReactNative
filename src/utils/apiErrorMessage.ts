@@ -36,6 +36,14 @@ export function friendlyApiErrorMessage(
   if (lower.includes('503') || lower.includes('service unavailable')) {
     return 'The service is temporarily busy. Please try again in a little while.';
   }
+  if (
+    lower.includes('429') ||
+    lower.includes('too many requests') ||
+    lower.includes('rate limit') ||
+    lower.includes('processing your journey')
+  ) {
+    return 'The service is temporarily busy. Please wait a moment and try again.';
+  }
   if (lower.includes('504') || lower.includes('gateway timeout')) {
     return 'The request took too long. Please check your connection and try again.';
   }
@@ -46,6 +54,10 @@ export function friendlyApiErrorMessage(
   // Backend often returns snake_case tokens for OTP — never show "Something went wrong".
   const otpFriendly = otpFriendlyMessage(lower, text);
   if (otpFriendly != null) return otpFriendly;
+
+  if (isMultipleTabsSessionError(text)) {
+    return 'This journey was open in another session. Refreshing your latest step — please continue from here.';
+  }
 
   if (isTechnicalBackendToken(lower)) {
     return "We couldn't load this step right now. Please tap Try Again.";
@@ -108,7 +120,8 @@ function defaultForStatus(statusCode: number | null): string {
     case 502:
       return 'Our servers are temporarily unavailable. Please wait a moment and tap Try Again.';
     case 503:
-      return 'The service is temporarily busy. Please try again in a little while.';
+    case 429:
+      return 'The service is temporarily busy. Please wait a moment and try again.';
     case 504:
       return 'The request took too long. Please check your connection and try again.';
     case 500:
@@ -120,6 +133,34 @@ function defaultForStatus(statusCode: number | null): string {
     default:
       return 'Something went wrong. Please check your connection and tap Try Again.';
   }
+}
+
+/** Backend rejects get-context when an old journey cookie / parallel session is still active. */
+export function isMultipleTabsSessionError(raw?: string | null): boolean {
+  if (raw == null || raw.trim().length === 0) return false;
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('multiple tabs') ||
+    lower.includes('multiple tab') ||
+    lower.includes('another tab') ||
+    lower.includes('other tab') ||
+    lower.includes('another browser') ||
+    lower.includes('another device') ||
+    lower.includes('another session') ||
+    lower.includes('session overlap') ||
+    lower.includes('overlap detected') ||
+    lower.includes('session is already') ||
+    lower.includes('session already') ||
+    lower.includes('already open') ||
+    lower.includes('open elsewhere') ||
+    lower.includes('running elsewhere') ||
+    lower.includes('completing this journey in another') ||
+    (lower.includes('session') &&
+      (lower.includes('somewhere else') ||
+        lower.includes('kahin') ||
+        lower.includes('another place') ||
+        lower.includes('other place')))
+  );
 }
 
 /** Backend get-context / process error when uploaded PDF is still locked. */

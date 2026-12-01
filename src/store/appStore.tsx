@@ -241,13 +241,82 @@ export class AppStore extends ChangeNotifier {
     this.notifyListeners();
   }
 
+  /** Clears both unauth (`error`) and auth (`errorWithAuth`) load failures so Try Again can recover. */
+  clearLoadErrors(): void {
+    this._error = null;
+    this._errorWithAuth = null;
+    this._lastGetContextRawBody = null;
+    this._lastGetContextStatusCode = null;
+    this.notifyListeners();
+  }
+
+  /**
+   * Apply a get-context-shaped payload without a network round-trip.
+   * Used when get-user returns `first_page_response` so OTP UI can show immediately.
+   */
+  applyAuthContextPayload(data: any): boolean {
+    if (!isMap(data)) return false;
+
+    let withContext: AnyMap | null = null;
+    if (isMap(data.context) && isMap(data.context.page)) {
+      withContext = data.success === true ? data : {...data, success: true};
+    } else if (isMap(data.page)) {
+      withContext = {
+        success: true,
+        context: {
+          position: data.position ?? data.page?.name ?? data.page?.data?.label,
+          page: data.page,
+        },
+      };
+    } else if (Array.isArray(data.fields) || isMap(data.data)) {
+      // first_page_response sometimes IS the page/workflow node.
+      withContext = {
+        success: true,
+        context: {
+          position: data.position ?? data.name ?? data.data?.label,
+          page: data,
+        },
+      };
+    }
+    if (withContext == null || !isMap(withContext.context) || !isMap(withContext.context.page)) {
+      return false;
+    }
+    const page = withContext.context.page;
+    const fieldCount = Array.isArray(page.fields)
+      ? page.fields.length
+      : Array.isArray(page.data?.fields)
+        ? page.data.fields.length
+        : 0;
+    if (fieldCount === 0) return false;
+
+    this._fieldsWithAuth = withContext;
+    this._errorWithAuth = null;
+    this._lastGetContextStatusCode = null;
+    this._lastGetContextRawBody = null;
+
+    const context = withContext.context;
+    this._cacheWorkflowKeyFrom(context, 'context');
+    if ('position' in context) {
+      this._currentPosition = context.position == null ? null : toStr(context.position);
+    }
+    if ('id' in page) {
+      this._currentPageId = page.id == null ? null : toStr(page.id);
+    }
+    this._loadingWithAuth = false;
+    this.notifyListeners();
+    debugPrint(
+      `[AppStore] applyAuthContextPayload OK position=${this._currentPosition ?? ''} fields=${fieldCount}`,
+    );
+    return true;
+  }
+
   async fetchWorkflowFieldsWithAuth(
     urlCompany: string,
     urlWorkflowName: string,
     fullQueryString: string,
-    options: {postBody?: AnyMap | null; silent?: boolean} = {},
+    options: {postBody?: AnyMap | null; silent?: boolean; timeoutMs?: number} = {},
   ): Promise<void> {
-    const {postBody, silent = false} = options;
+    const {postBody, silent = false, timeoutMs} = options;
     // Normalize query string: remove any leading '?' and rebuild path correctly
     const cleanQuery = fullQueryString.startsWith('?') ? fullQueryString.substring(1) : fullQueryString;
 
@@ -283,19 +352,24 @@ export class AppStore extends ChangeNotifier {
       this._lastGetContextRawBody = null;
     }
     try {
-      let res: HttpResponse = await ApiClient.post(fullPath, {body: requestBody});
+      let res: HttpResponse = await ApiClient.post(fullPath, {body: requestBody, timeoutMs});
+      // Limited retries. 502→429 loops make rate-limit worse — after a 429, one long wait only.
       const maxAttempts = 3;
-      for (
-        let attempt = 1;
-        attempt < maxAttempts && res.statusCode === 500 && _isGenericHtml500(res.body);
-        attempt++
-      ) {
-        const wait = 450 * attempt;
+      for (let attempt = 1; attempt < maxAttempts; attempt++) {
+        const retryInfra =
+          (res.statusCode === 500 && _isGenericHtml500(res.body)) ||
+          res.statusCode === 502 ||
+          res.statusCode === 503 ||
+          res.statusCode === 504 ||
+          res.statusCode === 429;
+        if (!retryInfra) break;
+        const wait = res.statusCode === 429 ? 2500 * attempt : 600 * attempt;
         debugPrint(
-          `[AppStore] get-context HTTP 500 (generic HTML) - retry ${attempt}/${maxAttempts} after ${wait}ms`,
+          `[AppStore] get-context HTTP ${res.statusCode} - retry ${attempt}/${maxAttempts} after ${wait}ms`,
         );
         await delay(wait);
-        res = await ApiClient.post(fullPath, {body: requestBody});
+        res = await ApiClient.post(fullPath, {body: requestBody, timeoutMs});
+        if (res.statusCode === 429 && attempt >= 2) break;
       }
       debugPrint(`[AppStore] fetchWorkflowFieldsWithAuth Response: ${res.statusCode}`);
       // Do NOT dump full get-context body — it can be huge and freeze Metro / JS thread
