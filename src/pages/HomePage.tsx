@@ -242,6 +242,9 @@ function createFields() {
     otpResendTimerEpoch: 0,
     /** Bumped on invalid OTP so digit boxes clear without resetting resend cooldown. */
     otpInputClearEpoch: 0,
+    /** Sticky OTP Continue — mirrored from OtpVerifySection progress. */
+    otpStickyValue: '',
+    otpStickyCanSubmit: false,
     webViewTransitionActive: false,
     logoutLoading: false,
     /**
@@ -1906,6 +1909,8 @@ export function HomePage(props: Props) {
       position: toStrOrNull(ctx?.position),
       pageLabel: toStrOrNull(ctx?.page?.data?.label),
     });
+    h.otpStickyValue = '';
+    h.otpStickyCanSubmit = false;
   }
 
   function finishSubmitTransition(opts: {store: AppStore; applyFreshStep: boolean}): void {
@@ -6826,7 +6831,7 @@ export function HomePage(props: Props) {
     submitButton: AnyMap | null | undefined,
     s: AppStore,
     isAuth: boolean,
-  ): React.ReactElement {
+  ): {content: React.ReactElement; stickyFooter: React.ReactNode} {
     // Check if this is segments screen / mobile screen
     const withAuth = isMap(s.fieldsWithAuth) ? s.fieldsWithAuth : null;
     const ctx: AnyMap | null = contextForUi(s) ?? (isMap(withAuth?.context) ? withAuth!.context : null);
@@ -7291,7 +7296,7 @@ export function HomePage(props: Props) {
         ? buildNomineeKycFormLayout(rowsArgs)
         : buildSequencedFormRowsWithStandingExpansion(rowsArgs);
 
-    return (
+    const formBody = (
       <View
         // Figma Mobile Individual: flat white body (no bordered card)
         style={{
@@ -7378,28 +7383,6 @@ export function HomePage(props: Props) {
                       />
                     </View>
                   ) : null}
-                  <View style={{height: 28}} />
-                  <ElevatedButton
-                    fullWidth
-                    minHeight={54}
-                    paddingVertical={16}
-                    paddingHorizontal={20}
-                    borderRadius={12}
-                    trailingArrow={!submitCtaDisabled && !h.submitLoading}
-                    arrowColor={KycTheme.brandAccent}
-                    loading={h.submitLoading}
-                    label="Continue"
-                    backgroundColor={submitCtaDisabled ? KycTheme.buttonDisabledPurple : KycTheme.primary}
-                    disabledBackgroundColor={KycTheme.buttonDisabledPurple}
-                    onPress={
-                      submitCtaDisabled
-                        ? null
-                        : () => {
-                            debugPrint(`[HomePage] Segments Continue clicked! isAuth=${isAuth}`);
-                            submitPrimaryAction({isAuth, position, pageLabel});
-                          }
-                    }
-                  />
                 </>
               );
             }
@@ -7541,120 +7524,190 @@ export function HomePage(props: Props) {
               <View style={{height: 24}} />
             </>
           ) : null}
-          {/* Brokerage plan link lives inside SegmentsSelection (Groww list). */}
-          {canShowPanConfirmReview(position, pageLabel) ||
-          canShowDigilockerAddressConfirm(position, pageLabel) ? (
+          {/* Primary CTAs live in KycLayout stickyFooter — see stickyActions below. */}
+          {showSecurityFooter ? (
             <>
               <View style={{height: 24}} />
-              <View style={{flexDirection: 'row', alignItems: 'stretch'}}>
-                <View style={{flex: 1}}>
-                  <OutlinedButton
-                    fullWidth
-                    minHeight={50}
-                    paddingVertical={13}
-                    borderRadius={10}
-                    borderColor={KycTheme.primary}
-                    foregroundColor={KycTheme.primary}
-                    label={
-                      canShowDigilockerAddressConfirm(position, pageLabel) ? 'No, Edit' : 'No, Edit PAN'
-                    }
-                    onPress={
-                      h.submitLoading || panStepFetching
-                        ? null
-                        : () => {
-                            if (canShowDigilockerAddressConfirm(position, pageLabel)) {
-                              // KRA web: "No, Edit" = decline continue-with-KRA + show fields.
-                              if (CF.isKraDetailsStep(position, pageLabel)) {
-                                applyKraContinueChoice(false);
-                              }
-                              h.addressConfirmEditMode = true;
-                              h.digilockerConfirmEditMode = true;
-                            } else {
-                              // Allow a different PAN to re-trigger export-data after edit.
-                              h.panConfirmEditMode = true;
-                              h.panExportLastPan = readFormPanNumber() || null;
-                            }
-                            rerender();
-                          }
-                    }
-                  />
-                </View>
-                <View style={{width: 12}} />
-                <View style={{flex: 1}}>
-                  <ElevatedButton
-                    fullWidth
-                    minHeight={50}
-                    paddingVertical={13}
-                    borderRadius={10}
-                    loading={(h.submitLoading && !h.ssoInProgress) || panStepFetching}
-                    loadingLabel={panStepFetching ? 'Fetching details...' : 'Processing...'}
-                    label="Yes, Confirm"
-                    backgroundColor={submitCtaDisabled ? KycTheme.buttonDisabledPurple : KycTheme.primary}
-                    disabledBackgroundColor={KycTheme.buttonDisabledPurple}
-                    onPress={
-                      submitCtaDisabled
-                        ? null
-                        : () => {
-                            if (canShowDigilockerAddressConfirm(position, pageLabel)) {
-                              // KRA web: "Yes, Confirm" = continue with KRA details.
-                              if (CF.isKraDetailsStep(position, pageLabel)) {
-                                applyKraContinueChoice(true);
-                              }
-                              debugPrint(
-                                `[HomePage] Address Yes Confirm position=${position} label=${pageLabel}`,
-                              );
-                            } else {
-                              debugPrint('[HomePage] PAN Yes Confirm clicked');
-                            }
-                            submitPrimaryAction({isAuth, position, pageLabel});
-                          }
-                    }
-                  />
-                </View>
+              <View style={{flexDirection: 'row', alignItems: 'center', justifyContent: 'center'}}>
+                <MaterialIcon name="lock" size={16} color={KycTheme.textSecondary} />
+                <View style={{width: 8}} />
+                <Text style={{fontSize: 12, color: KycTheme.textSecondary}}>Your information is securely encrypted</Text>
               </View>
             </>
-          ) : showGenericSubmit ? (
-            <>
-              <View style={{height: isMobileStep ? 32 : 28}} />
-              <ElevatedButton
-                fullWidth
-                minHeight={54}
-                paddingVertical={16}
-                paddingHorizontal={20}
-                borderRadius={12}
-                trailingArrow={!submitCtaDisabled && !panStepFetching}
-                arrowColor={KycTheme.brandAccent}
-                loading={(h.submitLoading && !h.ssoInProgress) || panStepFetching}
-                loadingLabel={panStepFetching ? 'Fetching details...' : 'Processing...'}
-                label={primarySubmitLabel({isMobileStep, isEmailStep, submitButton})}
-                backgroundColor={
-                  submitCtaDisabled ? KycTheme.buttonDisabledPurple : KycTheme.primary
-                }
-                disabledBackgroundColor={KycTheme.buttonDisabledPurple}
-                onPress={
-                  submitCtaDisabled
-                    ? null
-                    : () => {
-                        debugPrint(`[HomePage] Submit button clicked! isAuth=${isAuth}, position=${position}`);
-                        if (
-                          isAuth &&
-                          !isMobileLoginSendOtpStep(position, pageLabel) &&
-                          enforceFatcaTaxResidencyNoOnSubmit({position, pageLabel, fieldList})
-                        ) {
-                          return;
-                        }
-                        submitPrimaryAction({isAuth, position, pageLabel});
-                      }
-                }
-              />
-            </>
           ) : null}
-          {!canShowPanConfirmReview(position, pageLabel) &&
-          !canShowDigilockerAddressConfirm(position, pageLabel) &&
-          showGenericSubmit &&
-          submitButton?.showSubmitAnywayButton === true ? (
+        </View>
+      </View>
+    );
+
+    const isPanOrAddressConfirm =
+      canShowPanConfirmReview(position, pageLabel) || canShowDigilockerAddressConfirm(position, pageLabel);
+    const otpEditKind =
+      otpField != null
+        ? h.otpEditDestination === 'mobile' || h.otpEditDestination === 'email'
+          ? h.otpEditDestination
+          : null
+        : null;
+
+    let stickyActions: React.ReactNode = null;
+    if (otpEditKind != null) {
+      stickyActions = buildOtpDestinationEditStickyActions();
+    } else if (otpField != null && otpFieldName != null) {
+      const otpBusy = h.submitLoading;
+      const otpReady = h.otpStickyCanSubmit && !otpBusy;
+      stickyActions = (
+        <ElevatedButton
+          fullWidth
+          minHeight={54}
+          paddingVertical={16}
+          paddingHorizontal={20}
+          borderRadius={12}
+          trailingArrow={otpReady}
+          arrowColor={KycTheme.brandAccent}
+          loading={otpBusy}
+          loadingLabel="Verifying..."
+          label="Continue"
+          backgroundColor={!otpReady ? KycTheme.buttonDisabledPurple : KycTheme.primary}
+          disabledBackgroundColor={KycTheme.buttonDisabledPurple}
+          onPress={
+            !otpReady
+              ? null
+              : () => {
+                  const code = h.otpStickyValue;
+                  if (code.length === 0) return;
+                  formNotifier.handleChange(otpFieldName, code);
+                  void handleCommonSubmit(false);
+                }
+          }
+        />
+      );
+    } else if (isSegmentsScreen) {
+      stickyActions = (
+        <ElevatedButton
+          fullWidth
+          minHeight={54}
+          paddingVertical={16}
+          paddingHorizontal={20}
+          borderRadius={12}
+          trailingArrow={!submitCtaDisabled && !h.submitLoading}
+          arrowColor={KycTheme.brandAccent}
+          loading={h.submitLoading}
+          label="Continue"
+          backgroundColor={submitCtaDisabled ? KycTheme.buttonDisabledPurple : KycTheme.primary}
+          disabledBackgroundColor={KycTheme.buttonDisabledPurple}
+          onPress={
+            submitCtaDisabled
+              ? null
+              : () => {
+                  debugPrint(`[HomePage] Segments Continue clicked! isAuth=${isAuth}`);
+                  submitPrimaryAction({isAuth, position, pageLabel});
+                }
+          }
+        />
+      );
+    } else if (isPanOrAddressConfirm) {
+      stickyActions = (
+        <View style={{flexDirection: 'row', alignItems: 'stretch'}}>
+          <View style={{flex: 1}}>
+            <OutlinedButton
+              fullWidth
+              minHeight={50}
+              paddingVertical={13}
+              borderRadius={10}
+              borderColor={KycTheme.primary}
+              foregroundColor={KycTheme.primary}
+              label={
+                canShowDigilockerAddressConfirm(position, pageLabel) ? 'No, Edit' : 'No, Edit PAN'
+              }
+              onPress={
+                h.submitLoading || panStepFetching
+                  ? null
+                  : () => {
+                      if (canShowDigilockerAddressConfirm(position, pageLabel)) {
+                        // KRA web: "No, Edit" = decline continue-with-KRA + show fields.
+                        if (CF.isKraDetailsStep(position, pageLabel)) {
+                          applyKraContinueChoice(false);
+                        }
+                        h.addressConfirmEditMode = true;
+                        h.digilockerConfirmEditMode = true;
+                      } else {
+                        // Allow a different PAN to re-trigger export-data after edit.
+                        h.panConfirmEditMode = true;
+                        h.panExportLastPan = readFormPanNumber() || null;
+                      }
+                      rerender();
+                    }
+              }
+            />
+          </View>
+          <View style={{width: 12}} />
+          <View style={{flex: 1}}>
+            <ElevatedButton
+              fullWidth
+              minHeight={50}
+              paddingVertical={13}
+              borderRadius={10}
+              loading={(h.submitLoading && !h.ssoInProgress) || panStepFetching}
+              loadingLabel={panStepFetching ? 'Fetching details...' : 'Processing...'}
+              label="Yes, Confirm"
+              backgroundColor={submitCtaDisabled ? KycTheme.buttonDisabledPurple : KycTheme.primary}
+              disabledBackgroundColor={KycTheme.buttonDisabledPurple}
+              onPress={
+                submitCtaDisabled
+                  ? null
+                  : () => {
+                      if (canShowDigilockerAddressConfirm(position, pageLabel)) {
+                        // KRA web: "Yes, Confirm" = continue with KRA details.
+                        if (CF.isKraDetailsStep(position, pageLabel)) {
+                          applyKraContinueChoice(true);
+                        }
+                        debugPrint(
+                          `[HomePage] Address Yes Confirm position=${position} label=${pageLabel}`,
+                        );
+                      } else {
+                        debugPrint('[HomePage] PAN Yes Confirm clicked');
+                      }
+                      submitPrimaryAction({isAuth, position, pageLabel});
+                    }
+              }
+            />
+          </View>
+        </View>
+      );
+    } else if (showGenericSubmit) {
+      stickyActions = (
+        <View style={{alignItems: 'stretch'}}>
+          <ElevatedButton
+            fullWidth
+            minHeight={54}
+            paddingVertical={16}
+            paddingHorizontal={20}
+            borderRadius={12}
+            trailingArrow={!submitCtaDisabled && !panStepFetching}
+            arrowColor={KycTheme.brandAccent}
+            loading={(h.submitLoading && !h.ssoInProgress) || panStepFetching}
+            loadingLabel={panStepFetching ? 'Fetching details...' : 'Processing...'}
+            label={primarySubmitLabel({isMobileStep, isEmailStep, submitButton})}
+            backgroundColor={submitCtaDisabled ? KycTheme.buttonDisabledPurple : KycTheme.primary}
+            disabledBackgroundColor={KycTheme.buttonDisabledPurple}
+            onPress={
+              submitCtaDisabled
+                ? null
+                : () => {
+                    debugPrint(`[HomePage] Submit button clicked! isAuth=${isAuth}, position=${position}`);
+                    if (
+                      isAuth &&
+                      !isMobileLoginSendOtpStep(position, pageLabel) &&
+                      enforceFatcaTaxResidencyNoOnSubmit({position, pageLabel, fieldList})
+                    ) {
+                      return;
+                    }
+                    submitPrimaryAction({isAuth, position, pageLabel});
+                  }
+            }
+          />
+          {submitButton?.showSubmitAnywayButton === true ? (
             <>
-              <View style={{height: 16}} />
+              <View style={{height: 12}} />
               <View
                 style={{
                   padding: 12,
@@ -7689,19 +7742,11 @@ export function HomePage(props: Props) {
               </View>
             </>
           ) : null}
-          {showSecurityFooter ? (
-            <>
-              <View style={{height: 24}} />
-              <View style={{flexDirection: 'row', alignItems: 'center', justifyContent: 'center'}}>
-                <MaterialIcon name="lock" size={16} color={KycTheme.textSecondary} />
-                <View style={{width: 8}} />
-                <Text style={{fontSize: 12, color: KycTheme.textSecondary}}>Your information is securely encrypted</Text>
-              </View>
-            </>
-          ) : null}
         </View>
-      </View>
-    );
+      );
+    }
+
+    return {content: formBody, stickyFooter: stickyActions};
   }
 
   /** Disable Continue on mobile step until 10 digits entered AND terms accepted */
@@ -8112,15 +8157,25 @@ export function HomePage(props: Props) {
             color: KycTheme.textPrimary,
           }}
         />
-        <View style={{height: 20}} />
+      </View>
+    );
+  }
+
+  function buildOtpDestinationEditStickyActions(): React.ReactElement {
+    const busy = h.submitLoading || h.resendOtpLoading;
+    return (
+      <View style={{alignItems: 'stretch'}}>
         <ElevatedButton
           fullWidth
+          minHeight={54}
+          paddingVertical={16}
+          borderRadius={12}
           label="Send OTP"
           loading={busy}
           loadingLabel="Sending..."
           onPress={busy ? null : () => void submitOtpDestinationEdit()}
         />
-        <View style={{height: 8}} />
+        <View style={{height: 4}} />
         <TextButton
           label="Cancel"
           foregroundColor={KycTheme.textSecondary}
@@ -8773,6 +8828,17 @@ export function HomePage(props: Props) {
           useSixBoxes
           otpLength={otpLength}
           enableSmsAutofill={isMobileOtp}
+          hideContinueButton
+          onOtpProgress={({otp, canSubmit}) => {
+            const prevCan = h.otpStickyCanSubmit;
+            const prevVal = h.otpStickyValue;
+            h.otpStickyValue = otp;
+            h.otpStickyCanSubmit = canSubmit;
+            // Re-render only when sticky CTA enablement / completed value changes.
+            if (prevCan !== canSubmit || (canSubmit && prevVal !== otp)) {
+              rerender();
+            }
+          }}
         />
 
         {/* Figma OTP screens: no Aadhaar note (shown on mobile entry step only). */}
@@ -9118,18 +9184,24 @@ export function HomePage(props: Props) {
       KycTheme.white,
       <View style={{flex: 1, backgroundColor: KycTheme.white}}>
         <StatusBar barStyle="dark-content" />
-        <KycLayout
-          title={pageTitle}
-          subtitle={pageSubtitle}
-          stepperSteps={null}
-          stepperIndex={null}
-          skipScaffold
-          contentKey={contentFadeKey}
-          leading={backButton}
-          trailing={isAuthenticated ? buildAuthenticatedHeaderActions(s) : undefined}
-          showDocumentsSection={showDocumentsSection}>
-          {buildForm(fieldList, activeFields, submitButton, s, isAuthenticated)}
-        </KycLayout>
+        {(() => {
+          const form = buildForm(fieldList, activeFields, submitButton, s, isAuthenticated);
+          return (
+            <KycLayout
+              title={pageTitle}
+              subtitle={pageSubtitle}
+              stepperSteps={null}
+              stepperIndex={null}
+              skipScaffold
+              contentKey={contentFadeKey}
+              leading={backButton}
+              trailing={isAuthenticated ? buildAuthenticatedHeaderActions(s) : undefined}
+              showDocumentsSection={showDocumentsSection}
+              stickyFooter={form.stickyFooter}>
+              {form.content}
+            </KycLayout>
+          );
+        })()}
       </View>,
       false,
     );

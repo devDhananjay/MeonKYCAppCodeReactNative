@@ -120,6 +120,13 @@ interface OtpVerifySectionProps {
   useSixBoxes?: boolean;
   /** Mobile OTP: Android SMS User Consent + OS sms-otp / oneTimeCode hints. */
   enableSmsAutofill?: boolean;
+  /**
+   * When true, Continue is not rendered inline — parent shows it in a sticky footer.
+   * Still auto-submits on complete / SMS autofill.
+   */
+  hideContinueButton?: boolean;
+  /** Fired whenever OTP digits / canSubmit change (for sticky CTA enablement). */
+  onOtpProgress?: ((state: {otp: string; canSubmit: boolean}) => void) | null;
 }
 
 /** OTP verify block — Figma Mobile Individual card + six boxes + Continue→ */
@@ -135,6 +142,8 @@ export function OtpVerifySection({
   resendLoading = false,
   otpLength = DEFAULT_OTP_LENGTH,
   enableSmsAutofill = false,
+  hideContinueButton = false,
+  onOtpProgress = null,
 }: OtpVerifySectionProps) {
   const [otp, setOtp] = useState('');
   const [autofillCode, setAutofillCode] = useState<string | null>(null);
@@ -144,6 +153,12 @@ export function OtpVerifySection({
   const autoSubmittedRef = useRef<string | null>(null);
   const verifyLoadingRef = useRef(verifyLoading);
   verifyLoadingRef.current = verifyLoading;
+  const onOtpProgressRef = useRef(onOtpProgress);
+  onOtpProgressRef.current = onOtpProgress;
+
+  useEffect(() => {
+    onOtpProgressRef.current?.({otp, canSubmit});
+  }, [otp, canSubmit]);
 
   const submitOtp = useCallback(
     (value: string) => {
@@ -241,22 +256,26 @@ export function OtpVerifySection({
       />
       <View style={{height: 16}} />
       <ResendRow remaining={remaining} enabled={enabled} resendLoading={resendLoading} onResendOtp={onResendOtp} />
-      <View style={{height: 28}} />
-      <ElevatedButton
-        fullWidth
-        minHeight={KycTheme.button.minHeight}
-        borderRadius={KycTheme.button.borderRadius}
-        paddingVertical={16}
-        paddingHorizontal={20}
-        trailingArrow={canSubmit && !verifyLoading}
-        arrowColor={KycTheme.brandAccent}
-        loading={verifyLoading}
-        loadingLabel="Verifying..."
-        label="Continue"
-        backgroundColor={!canSubmit || verifyLoading ? KycTheme.buttonDisabledPurple : KycTheme.primary}
-        disabledBackgroundColor={KycTheme.buttonDisabledPurple}
-        onPress={!canSubmit || verifyLoading ? null : () => submitOtp(otp)}
-      />
+      {!hideContinueButton ? (
+        <>
+          <View style={{height: 28}} />
+          <ElevatedButton
+            fullWidth
+            minHeight={KycTheme.button.minHeight}
+            borderRadius={KycTheme.button.borderRadius}
+            paddingVertical={16}
+            paddingHorizontal={20}
+            trailingArrow={canSubmit && !verifyLoading}
+            arrowColor={KycTheme.brandAccent}
+            loading={verifyLoading}
+            loadingLabel="Verifying..."
+            label="Continue"
+            backgroundColor={!canSubmit || verifyLoading ? KycTheme.buttonDisabledPurple : KycTheme.primary}
+            disabledBackgroundColor={KycTheme.buttonDisabledPurple}
+            onPress={!canSubmit || verifyLoading ? null : () => submitOtp(otp)}
+          />
+        </>
+      ) : null}
     </View>
   );
 }

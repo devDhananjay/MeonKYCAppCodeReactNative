@@ -44,7 +44,7 @@ import {useConnectivityRead} from '../services/connectivityController';
 import {StorageService} from '../services/storageService';
 import {useAppStoreRead} from '../store/appStore';
 import {KycTheme} from '../theme/kycTheme';
-import {delay, toStr} from '../utils/dartHelpers';
+import {delay, splitQueryString, toStr} from '../utils/dartHelpers';
 import {debugPrint} from '../utils/debug';
 import {encodeComponent, uriTryParse} from '../utils/dartUri';
 import {Fluttertoast} from '../utils/toast';
@@ -90,6 +90,39 @@ const kAaLoadTimeoutMs = 60000;
 function isOurKycHost(host: string): boolean {
   const h = host.toLowerCase();
   return h.includes('meon.co.in') || h.includes('stoxbox.in') || h.includes('infinn.in');
+}
+
+/** Case-insensitive query lookup (Digio/Meon keys vary in casing). */
+function queryParamCI(params: Record<string, string>, key: string): string | undefined {
+  const want = key.toLowerCase();
+  for (const [k, v] of Object.entries(params)) {
+    if (k.toLowerCase() === want) return v;
+  }
+  return undefined;
+}
+
+function hasQueryParamCI(params: Record<string, string>, key: string): boolean {
+  return queryParamCI(params, key) != null;
+}
+
+/**
+ * Digio often parks return keys in the hash (`#/gateway/...?meon_reverse_pennydrop=...`).
+ * Merge standard query + fragment query so RPD completion is not missed.
+ */
+function collectUrlQueryParams(url: string): Record<string, string> {
+  const uri = uriTryParse(url);
+  if (uri == null) return {};
+  const out: Record<string, string> = {...uri.queryParameters};
+  const frag = uri.fragment ?? '';
+  if (frag.length === 0) return out;
+  const qIdx = frag.indexOf('?');
+  if (qIdx >= 0) {
+    Object.assign(out, splitQueryString(frag.substring(qIdx + 1)));
+  } else if (frag.includes('=') && (frag.includes('&') || frag.includes('meon_') || frag.includes('reverse'))) {
+    // Rare: bare `key=value&...` fragment without `?`.
+    Object.assign(out, splitQueryString(frag));
+  }
+  return out;
 }
 
 interface Props {
@@ -370,6 +403,7 @@ export function WebViewPage(props: Props) {
     const lower = url.toLowerCase();
     if (
       lower.includes('meon_reverse_pennydrop') ||
+      lower.includes('reverse_pennydrop') ||
       lower.includes('reversepennydrop') ||
       lower.includes('rpd.meon')
     ) {
@@ -380,14 +414,24 @@ export function WebViewPage(props: Props) {
     const host = uri.host.toLowerCase();
     const path = uri.path.toLowerCase();
     const query = uri.query.toLowerCase();
+    const frag = (uri.fragment ?? '').toLowerCase();
+    const params = collectUrlQueryParams(url);
+    const hasRpdKey =
+      hasQueryParamCI(params, 'meon_reverse_pennydrop') ||
+      hasQueryParamCI(params, 'reversepennydrop') ||
+      hasQueryParamCI(params, 'reverse_pennydrop');
     return (
-      (isOurKycHost(host) || host.includes('digio.in')) &&
-      (path.includes('reverse_pennydrop') ||
-        path.includes('reversepennydrop') ||
-        path.includes('meon_reverse_pennydrop') ||
-        query.includes('reverse_pennydrop') ||
-        query.includes('reversepennydrop') ||
-        query.includes('meon_reverse_pennydrop'))
+      hasRpdKey ||
+      ((isOurKycHost(host) || host.includes('digio.in')) &&
+        (path.includes('reverse_pennydrop') ||
+          path.includes('reversepennydrop') ||
+          path.includes('meon_reverse_pennydrop') ||
+          query.includes('reverse_pennydrop') ||
+          query.includes('reversepennydrop') ||
+          query.includes('meon_reverse_pennydrop') ||
+          frag.includes('reverse_pennydrop') ||
+          frag.includes('reversepennydrop') ||
+          frag.includes('meon_reverse_pennydrop')))
     );
   }
 
@@ -1249,9 +1293,7 @@ export function WebViewPage(props: Props) {
     if (f.reversePennyPollTimer != null) return;
     if (f.redirectHandled || f.rpdSuccessHandled) return;
     f.reversePennyPollAttempts = 0;
-    // Poll every 5 seconds to let the page re-evaluate payment status and redirect when ready.
-    // RN needs this: Digio popup has no real window.opener, so the main page may never
-    // self-navigate after UPI return unless we reload.
+    // Poll every 5s: Digio popup has no real window.opener, so reload/probe after UPI.
     f.reversePennyPollTimer = setInterval(async () => {
       if (!isReversePennyDropFlow() || f.redirectHandled || f.rpdSuccessHandled || !f.mounted) {
         if (f.reversePennyPollTimer != null) clearInterval(f.reversePennyPollTimer);
@@ -1265,15 +1307,49 @@ export function WebViewPage(props: Props) {
         f.reversePennyPollTimer = null;
         return;
       }
-      // Only reload while we're on the reverse_pennydrop page; once we leave it, stop polling.
-      if (isReversePennyDropUrl(f.currentUrl)) {
+
+      // Probe popup/main for real return keys only (meon_reverse_pennydrop / reversepennydrop).
+      // Do NOT treat bare tr_id as success.
+      const probeHref = async (c: WebViewController, label: string): Promise<boolean> => {
+        try {
+          if (!c.isReady) return false;
+          const href = await c.evaluate(
+            'try { return String(window.location.href || ""); } catch (e) { return ""; }',
+          );
+          const urlStr = typeof href === 'string' ? href : String(href ?? '');
+          if (urlStr.length === 0) return false;
+          const qp = collectUrlQueryParams(urlStr);
+          if (!hasReversePennydropReturnKey(qp)) return false;
+          debugPrint(`[WebView] RPD poll ${label} return key href=${urlStr}`);
+          f.currentUrl = urlStr;
+          captureCompletionParamsIfApplicable(urlStr);
+          if (maybeCompleteRpdFromUrl(urlStr, 'nav')) return true;
+          if (maybeCompleteRpdFromUrl(urlStr, 'loaded')) return true;
+          return false;
+        } catch (e) {
+          debugPrint(`[WebView] RPD poll ${label} probe failed: ${e}`);
+          return false;
+        }
+      };
+
+      if (f.popupOpen) {
+        if (await probeHref(popupCtrl, 'popup')) return;
+      } else if (await probeHref(ctrl, 'main')) {
+        return;
+      }
+
+      // Reload only while still on the reverse-pennydrop page (not Digio gateway alone).
+      if (isReversePennyDropUrl(f.currentUrl) && !f.popupOpen) {
         f.reversePennyPollAttempts++;
         debugPrint(`[WebView] Reverse Penny Drop polling reload: ${f.currentUrl}`);
-        // Keep polling silent to avoid toast spam.
         await reloadWebViewInternal({showToast: false});
-      } else {
+      } else if (!f.popupOpen) {
+        // Left RPD URL with no return key — stop (same as pre-fix behavior).
         if (f.reversePennyPollTimer != null) clearInterval(f.reversePennyPollTimer);
         f.reversePennyPollTimer = null;
+      } else {
+        // Popup open on Digio — keep timer alive and only probe (no hard stop).
+        f.reversePennyPollAttempts++;
       }
     }, 5000);
   }
@@ -1522,16 +1598,13 @@ export function WebViewPage(props: Props) {
     if (meonKey != null && meonKey.length > 0) {
       // Digio sometimes puts the full Meon return URL in this key's value.
       if (meonKey.startsWith('http://') || meonKey.startsWith('https://')) {
-        const embedded = uriTryParse(meonKey);
-        if (embedded != null) {
-          Object.assign(out, embedded.queryParameters);
-        }
-      } else if (!out.reversepennydrop && !out.reverse_pennydrop) {
+        Object.assign(out, collectUrlQueryParams(meonKey));
+      } else if (!queryParamCI(out, 'reversepennydrop') && !queryParamCI(out, 'reverse_pennydrop')) {
         out.reversepennydrop =
           meonKey === '1' || meonKey.toLowerCase() === 'true' ? 'yes' : meonKey;
       }
     }
-    if (!out.reversepennydrop && !out.reverse_pennydrop) {
+    if (!queryParamCI(out, 'reversepennydrop') && !queryParamCI(out, 'reverse_pennydrop')) {
       out.reversepennydrop = 'yes';
     }
     return out;
@@ -1540,15 +1613,15 @@ export function WebViewPage(props: Props) {
   /** Digio/Meon sometimes put the return link in a param value. */
   function extractEmbeddedReversePennydropUrl(params: Record<string, string>): string | null {
     const candidates = [
-      params.meon_reverse_pennydrop,
-      params.redirect_url,
-      params.return_url,
-      params.redirect,
-      params.callback_url,
-      params.next,
-      params.url,
-      params.redirectUrl,
-      params.returnUrl,
+      queryParamCI(params, 'meon_reverse_pennydrop'),
+      queryParamCI(params, 'redirect_url'),
+      queryParamCI(params, 'return_url'),
+      queryParamCI(params, 'redirect'),
+      queryParamCI(params, 'callback_url'),
+      queryParamCI(params, 'next'),
+      queryParamCI(params, 'url'),
+      queryParamCI(params, 'redirectUrl'),
+      queryParamCI(params, 'returnUrl'),
     ];
     for (const raw of candidates) {
       const v = (raw ?? '').trim();
@@ -1637,8 +1710,14 @@ export function WebViewPage(props: Props) {
     if (!('success' in f.completionParams) || f.completionParams.success.length === 0) {
       f.completionParams.success = 'yes';
     }
-    if (!f.completionParams.reversepennydrop && !f.completionParams.reverse_pennydrop) {
-      f.completionParams.reversepennydrop = fromParams.reversepennydrop ?? fromParams.reverse_pennydrop ?? 'yes';
+    if (
+      !queryParamCI(f.completionParams, 'reversepennydrop') &&
+      !queryParamCI(f.completionParams, 'reverse_pennydrop')
+    ) {
+      f.completionParams.reversepennydrop =
+        queryParamCI(fromParams, 'reversepennydrop') ??
+        queryParamCI(fromParams, 'reverse_pennydrop') ??
+        'yes';
     }
     try {
       store.setRpdSuccessReturn(true);
@@ -1665,33 +1744,52 @@ export function WebViewPage(props: Props) {
   function maybeCompleteRpdFromUrl(url: string, phase: 'nav' | 'loaded' = 'nav'): boolean {
     if (f.redirectHandled || f.rpdSuccessHandled) return false;
     const uri = uriTryParse(url);
-    if (uri == null || Object.keys(uri.queryParameters).length === 0) return false;
+    if (uri == null) return false;
 
-    const rawParams = uri.queryParameters;
+    // Include hash-query params (Digio `#/gateway/...?meon_reverse_pennydrop=`).
+    const rawParams = collectUrlQueryParams(url);
+    if (Object.keys(rawParams).length === 0 && !(uri.path ?? '').toLowerCase().includes('meon_reverse')) {
+      return false;
+    }
+
     const params = normalizeRpdReturnParams(rawParams);
     const pathLower = uri.path.toLowerCase();
-    const hasMeonRpdPath = pathLower.includes('meon_reverse_pennydrop');
+    const fragLower = (uri.fragment ?? '').toLowerCase();
+    const hostLower = uri.host.toLowerCase();
+    const hasMeonRpdPath =
+      pathLower.includes('meon_reverse_pennydrop') || fragLower.includes('meon_reverse_pennydrop');
+    const hasReturnKey = hasReversePennydropReturnKey(rawParams) || hasMeonRpdPath;
 
-    // 1) Meon/Digio return with reversepennydrop / meon_reverse_pennydrop — finish after load.
-    if (hasReversePennydropReturnKey(rawParams) || hasMeonRpdPath) {
+    // 1) Meon/Digio return with reversepennydrop / meon_reverse_pennydrop.
+    if (hasReturnKey) {
       Object.assign(f.completionParams, params);
       f.rpdMeonReturnLoading = true;
-      if (phase === 'loaded') {
+      // Digio SPA / hash routes often never fire a second full load — finish on nav too
+      // when the return key is already present (especially on digio.in or after UPI resume).
+      const finishNow =
+        phase === 'loaded' ||
+        hostLower.includes('digio.in') ||
+        hasQueryParamCI(rawParams, 'meon_reverse_pennydrop');
+      if (finishNow) {
+        // eslint-disable-next-line no-console
+        console.warn('[RPD-DEBUG] Finishing RPD on', phase, url, params);
         finishRpdMeonReturn(params, url);
         return true;
       }
       // eslint-disable-next-line no-console
       console.warn('[RPD-DEBUG] Allowing reversepennydrop/meon_reverse_pennydrop URL in WebView:', url);
       debugPrint(`[WebView] RPD return URL — keep loading in WebView: ${url}`);
-      return false; // allow navigation
+      return false; // allow Meon page to load, finish on loaded
     }
 
     // 2) Digio intermediate success — force WebView onto Meon reversepennydrop URL.
+    // NEVER treat bare `?tr_id=` on rpd.meon as success (that is the OPENING page → loop).
     if (isReversePennyDropUrl(url) && !f.rpdMeonReturnLoading && phase === 'nav') {
+      const successVal = (queryParamCI(rawParams, 'success') ?? '').toLowerCase();
       const digioSuccess =
-        (params.success ?? '').toLowerCase() === 'yes' ||
-        'transaction_id' in params ||
-        'meon_reverse_pennydrop' in rawParams;
+        successVal === 'yes' ||
+        hasQueryParamCI(rawParams, 'transaction_id') ||
+        hasQueryParamCI(rawParams, 'meon_reverse_pennydrop');
       if (digioSuccess) {
         captureCompletionParamsIfApplicable(url);
         const embedded = extractEmbeddedReversePennydropUrl(rawParams);
@@ -1716,7 +1814,9 @@ export function WebViewPage(props: Props) {
    */
   function captureCompletionParamsIfApplicable(url: string): void {
     const uri = uriTryParse(url);
-    if (uri == null || Object.keys(uri.queryParameters).length === 0) return;
+    if (uri == null) return;
+    const mergedParams = collectUrlQueryParams(url);
+    if (Object.keys(mergedParams).length === 0) return;
 
     const host = uri.host.toLowerCase();
     const path = uri.path.toLowerCase();
@@ -1725,6 +1825,7 @@ export function WebViewPage(props: Props) {
       isOurKycHost(host) &&
       !host.includes('api.') &&
       !host.includes('accounts.');
+    const isDigioHost = host.includes('digio.in');
 
     // Known completion params that indicate step completion or carry
     // important status for external flows (eSign, RPD, Reverse Penny Drop, AA CAMS, etc.)
@@ -1742,23 +1843,26 @@ export function WebViewPage(props: Props) {
       'resdate',
       'fi',
     ];
-    const hasCompletionParams = Object.keys(uri.queryParameters).some(key =>
+    const hasCompletionParams = Object.keys(mergedParams).some(key =>
       completionParamKeys.includes(key.toLowerCase()),
     );
 
-    // Flutter parity: our domain + (!workflowPath || hasCompletionParams)
-    if (isOurDomain && (!isWorkflowPath || hasCompletionParams)) {
-      for (const [key, value] of Object.entries(uri.queryParameters)) {
-        const keyLower = key.toLowerCase();
-        // Never override routing params (state, client_token, auto) from intermediate domains
-        // These should always come from the final workflow URL (bp_flow, etc.)
-        if (value.length > 0 && keyLower !== 'state' && keyLower !== 'client_token' && keyLower !== 'auto') {
-          f.completionParams[key] = value;
-        }
+    // Our domain (Flutter parity) OR Digio/RPD return keys (Android Digio callback).
+    const shouldCapture =
+      (isOurDomain && (!isWorkflowPath || hasCompletionParams)) ||
+      ((isDigioHost || isReversePennyDropFlow()) && hasCompletionParams);
+    if (!shouldCapture) return;
+
+    for (const [key, value] of Object.entries(mergedParams)) {
+      const keyLower = key.toLowerCase();
+      // Never override routing params (state, client_token, auto) from intermediate domains
+      // These should always come from the final workflow URL (bp_flow, etc.)
+      if (value.length > 0 && keyLower !== 'state' && keyLower !== 'client_token' && keyLower !== 'auto') {
+        f.completionParams[key] = value;
       }
-      if (Object.keys(f.completionParams).length > 0) {
-        debugPrint(`[WebView] Captured completion params: ${toStr(f.completionParams)}`);
-      }
+    }
+    if (Object.keys(f.completionParams).length > 0) {
+      debugPrint(`[WebView] Captured completion params: ${toStr(f.completionParams)}`);
     }
   }
 
@@ -2857,17 +2961,11 @@ export function WebViewPage(props: Props) {
       return false;
     }
 
-    // Digio can navigate/complete by updating query params within the popup.
-    // Capture those completion params and immediately trigger the same backend
-    // completion flow as we do on the main WebView.
+    // Digio can navigate/complete by updating query params within the popup
+    // (including hash routes with meon_reverse_pennydrop).
     captureCompletionParamsIfApplicable(url);
-    const popupUri = uriTryParse(url);
-    if (
-      popupUri != null &&
-      Object.keys(popupUri.queryParameters).length > 0 &&
-      !f.redirectHandled &&
-      !f.rpdSuccessHandled
-    ) {
+    const popupParams = collectUrlQueryParams(url);
+    if (Object.keys(popupParams).length > 0 && !f.redirectHandled && !f.rpdSuccessHandled) {
       const completionParamKeys = [
         'success',
         'transaction_id',
@@ -2877,7 +2975,7 @@ export function WebViewPage(props: Props) {
         'meon_reverse_pennydrop',
         'esign',
       ];
-      const hasCompletionParams = Object.keys(popupUri.queryParameters).some(key =>
+      const hasCompletionParams = Object.keys(popupParams).some(key =>
         completionParamKeys.includes(key.toLowerCase()),
       );
       if (hasCompletionParams) {
@@ -2887,17 +2985,17 @@ export function WebViewPage(props: Props) {
         // Digio popup intermediate success — keep popup/main flow open for Meon redirect.
         if (
           isReversePennyDropFlow() ||
-          'tr_id' in popupUri.queryParameters ||
-          'transaction_id' in popupUri.queryParameters
+          hasQueryParamCI(popupParams, 'tr_id') ||
+          hasQueryParamCI(popupParams, 'transaction_id')
         ) {
           debugPrint('[WebView][Popup] Digio partial RPD params — waiting for reversepennydrop URL');
           return true;
         }
 
         void handleRedirectComplete({
-          state: popupUri.queryParameters.state ?? f.preservedState,
-          clientToken: popupUri.queryParameters.client_token ?? f.preservedClientToken,
-          auto: popupUri.queryParameters.auto ?? f.preservedAuto,
+          state: queryParamCI(popupParams, 'state') ?? f.preservedState,
+          clientToken: queryParamCI(popupParams, 'client_token') ?? f.preservedClientToken,
+          auto: queryParamCI(popupParams, 'auto') ?? f.preservedAuto,
           verifyCompleted: false,
         });
         return false;
