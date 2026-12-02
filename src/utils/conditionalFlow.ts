@@ -874,6 +874,70 @@ export function parsePrepopulateSourceFieldName(prepopulateValue: any): string |
   return null;
 }
 
+function _usablePrepopulateLiteral(raw: any): string | null {
+  if (raw == null) return null;
+  if (typeof raw === 'boolean' || typeof raw === 'number') return toStr(raw);
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (s.length === 0 || isApiFieldPlaceholderValue(s) || looksLikePrepopulateSourceKey(s)) {
+    return null;
+  }
+  return s;
+}
+
+/**
+ * Resolve a field value for UI seed:
+ * 1) own `value` (dropoff)
+ * 2) `prepopulateValue` source key lookup in form / step / get-context index / user-details
+ *
+ * Web `detailspan` wires `temp_pan_no` ← `pan_number2`, `dob` ← `dob1`, `pan_name` ← `customer_name`.
+ */
+export function resolveFieldPrepopulateFromSources(opts: {
+  field: AnyMap;
+  formData: AnyMap;
+  stepFields?: Fields;
+  fieldsWithAuth?: any;
+  userDetails?: any;
+}): string | null {
+  const {field, formData, stepFields, fieldsWithAuth, userDetails} = opts;
+  const own = _usablePrepopulateLiteral(field.value);
+  if (own != null) return own;
+
+  if (field.isPrepopulate !== true) return null;
+  const source = parsePrepopulateSourceFieldName(field.prepopulateValue);
+  if (source == null || source.length === 0) return null;
+
+  const fromForm = _usablePrepopulateLiteral(formData[source]);
+  if (fromForm != null) return fromForm;
+
+  const index = buildFieldValueIndex({formData, stepFields, fieldsWithAuth});
+  const fromIndex =
+    _usablePrepopulateLiteral(index[source]) ??
+    _usablePrepopulateLiteral(index[source.toLowerCase()]);
+  if (fromIndex != null) return fromIndex;
+
+  // Case-insensitive scan of index (pan_Number2 etc.).
+  const sourceLc = source.toLowerCase();
+  for (const [k, v] of Object.entries(index)) {
+    if (k.toLowerCase() !== sourceLc) continue;
+    const lit = _usablePrepopulateLiteral(v);
+    if (lit != null) return lit;
+  }
+
+  const ud = userDetailsDataMap(userDetails);
+  if (ud != null) {
+    const fromUd =
+      _usablePrepopulateLiteral(ud[source]) ?? _usablePrepopulateLiteral(ud[sourceLc]);
+    if (fromUd != null) return fromUd;
+    for (const [k, v] of Object.entries(ud)) {
+      if (k.toLowerCase() !== sourceLc) continue;
+      const lit = _usablePrepopulateLiteral(v);
+      if (lit != null) return lit;
+    }
+  }
+  return null;
+}
+
 /** Index field name -> value from formData, step fields, and full get-context payload. */
 export function buildFieldValueIndex(opts: {
   formData: AnyMap;

@@ -59,7 +59,7 @@ import {goTo, navigationRef} from '../navigation/router';
 import {isPickedFile} from '../types/pickedFile';
 import type {PickedFile} from '../types/pickedFile';
 import {MaterialColors} from '../theme/kycTheme';
-import {base64ToBytes} from '../utils/base64';
+import {base64ToBytes, utf8Decode} from '../utils/base64';
 import {DefaultFirebaseOptions} from '../config/firebaseOptions';
 import {KycLayout} from '../components/KycLayout';
 import {KycStepperBar} from '../components/KycStepperBar';
@@ -308,6 +308,8 @@ function createFields() {
     googleSignInLoading: false,
     /** Next email-step continue must send isgooglesignin=yes + googlesigninmail. */
     googleSignInSubmitPending: false,
+    /** Google profile display name → backend `customer_name1`. */
+    persistedGoogleCustomerName: null as string | null,
     /** One fetch of `/api/user-details` per DigiLocker step visit (fresh Aadhaar photo URL). */
     digilockerUserDetailsFetchStarted: false,
     /** One-shot guard: if we already attempted SSO for this widget instance, don't retry on rebuild. */
@@ -3362,7 +3364,9 @@ export function HomePage(props: Props) {
 
         // Tokens must be stored before get-context (Authorization header).
         // Nested / alternate keys (refresh_token, refresh, token) handled in authSession.
-        await persistAuthTokensFromBody(body);
+        const persistedTokens = await persistAuthTokensFromBody(body);
+        const token =
+          persistedTokens.accessToken ?? (await StorageService.getAccessToken());
         void StorageService.setAuthSuccess('true');
         void StorageService.setMessage(toStrOrNull(body?.msg) ?? '');
         void StorageService.setUserStep(toStrOrNull(body?.position) ?? '');
@@ -3405,7 +3409,7 @@ export function HomePage(props: Props) {
           });
           if (contextResult !== 'ok') {
             // OTP SMS already sent but get-context hung — do NOT stay on mobile login.
-            if (otpSetSignal && loginKind != null && token != null) {
+            if (otpSetSignal && loginKind != null && token != null && token.length > 0) {
               debugPrint(
                 `[HomePage] get-context failed after OTP set — synthesizing ${loginKind}_otp step`,
               );
@@ -4219,6 +4223,34 @@ export function HomePage(props: Props) {
           toStr(data.isgooglesignin ?? formNotifier.formData.isgooglesignin)
             .trim()
             .toLowerCase() === 'yes';
+        // Google profile display name for `customer_name1` (same injection style as googlesigninmail).
+        let googleUserName = (
+          toStr(h.persistedGoogleCustomerName ?? '').trim() ||
+          toStr(
+            formNotifier.formData.customer_name1 ??
+              data.customer_name1 ??
+              formNotifier.formData.customer_name ??
+              data.customer_name ??
+              '',
+          ).trim()
+        );
+        // Last-chance: if sign-in left name empty, pull it from Google before POST.
+        if (fromGoogleSignIn && googleUserName.length === 0) {
+          try {
+            const retryTokens = await GoogleSignin.getTokens();
+            googleUserName =
+              (await fetchGoogleUserInfoName(retryTokens.accessToken)) ||
+              nameFromGoogleIdToken(retryTokens.idToken) ||
+              '';
+            if (googleUserName.length > 0) {
+              h.persistedGoogleCustomerName = googleUserName;
+              formNotifier.formData.customer_name1 = googleUserName;
+              debugPrint(`[HomePage] Email continue: recovered customer_name1="${googleUserName}" via userinfo`);
+            }
+          } catch (nameRetryErr) {
+            debugPrint(`[HomePage] Email continue: customer_name1 retry failed: ${nameRetryErr}`);
+          }
+        }
         for (const k of Object.keys(data)) delete data[k];
         data.email = resolvedEmail;
         data.select__dependency = selectDependency.length === 0 ? 'Self' : selectDependency;
@@ -4227,9 +4259,11 @@ export function HomePage(props: Props) {
         if (fromGoogleSignIn && googleMail.length > 0) {
           data.isgooglesignin = 'yes';
           data.googlesigninmail = googleMail;
+          // Workflow field key is `customer_name1`.
+          data.customer_name1 = googleUserName;
           h.googleSignInSubmitPending = false;
           debugPrint(
-            `[HomePage] Email continue (Google): isgooglesignin=yes googlesigninmail=${googleMail}`,
+            `[HomePage] Email continue (Google) FINAL body=${JSON.stringify(data)}`,
           );
         }
       }
@@ -4951,11 +4985,111 @@ export function HomePage(props: Props) {
       o?.pan_number ??
       o?.temp_pan_no ??
       o?.pan_no ??
+      o?.pan_number2 ??
       formNotifier.formData.pan_number ??
       formNotifier.formData.temp_pan_no ??
       formNotifier.formData.pan_no ??
+      formNotifier.formData.pan_number2 ??
       '';
     return toStr(raw).trim().toUpperCase();
+  }
+
+  /**
+   * Web detailspan / pan:
+   * 1) Prefer API `value` when already dropoff-filled (e.g. temp_pan_no="KTNPS3781J").
+   * 2) Else resolve `isPrepopulate` source keys (pan_number2 / dob1 / customer_name).
+   * Returns the best PAN found so export-data can fill any missing DOB/name.
+   */
+  function applyPanStepPrepopulateFromSources(s: AppStore, fieldList: any[]): string | null {
+    let changed = false;
+    let resolvedPan: string | null = null;
+    const withAuth = isMap(s.fieldsWithAuth) ? s.fieldsWithAuth : null;
+
+    const isPanIdentityName = (nl: string): boolean =>
+      nl === 'temp_pan_no' ||
+      nl === 'pan_number' ||
+      nl === 'pan_no' ||
+      nl === 'pan_number2' ||
+      (nl.includes('pan') && !nl.includes('dob') && !nl.includes('name') && !nl.includes('father'));
+
+    for (const f of fieldList) {
+      if (!isMap(f)) continue;
+      const name = toStrOrNull(f.name);
+      if (name == null || name.length === 0) continue;
+      const nl = name.toLowerCase();
+      const existing = formNotifier.formData[name];
+      const existingStr = existing == null ? '' : toStr(existing).trim();
+      const existingUsable =
+        existingStr.length > 0 &&
+        !CF.looksLikePrepopulateSourceKey(existingStr) &&
+        !CF.isApiFieldPlaceholderValue(existing);
+
+      // Dropoff `value` wins on step enter (even over a stale non-empty form value for PAN keys).
+      const apiValueRaw = f.value;
+      const apiLiteral =
+        apiValueRaw != null &&
+        !CF.isApiFieldPlaceholderValue(apiValueRaw) &&
+        !(typeof apiValueRaw === 'string' && CF.looksLikePrepopulateSourceKey(apiValueRaw))
+          ? toStr(apiValueRaw).trim()
+          : '';
+
+      let next: string | null = null;
+      if (apiLiteral.length > 0) {
+        // Always apply API dropoff for identity fields; for others only if form empty.
+        if (isPanIdentityName(nl) || !existingUsable) {
+          next = apiLiteral;
+        }
+      } else if (f.isPrepopulate === true && !existingUsable) {
+        next = CF.resolveFieldPrepopulateFromSources({
+          field: f,
+          formData: formNotifier.formData,
+          stepFields: fieldList,
+          fieldsWithAuth: withAuth,
+          userDetails: s.userDetails,
+        });
+      }
+
+      if (next == null || next.trim().length === 0) {
+        if (existingUsable && isPanIdentityName(nl) && isValidIndianPan(existingStr.toUpperCase())) {
+          resolvedPan = existingStr.toUpperCase();
+        }
+        continue;
+      }
+
+      const nextTrim = next.trim();
+      if (existingStr !== nextTrim) {
+        formNotifier.handleChange(name, nextTrim, {
+          type: toStrOrNull(f.type) ?? 'text',
+          validationType: toStrOrNull(f.validation),
+        });
+        changed = true;
+        debugPrint(
+          `[HomePage] PAN step seed ${name} ← ${apiLiteral.length > 0 ? 'api.value' : 'prepopulate'} (len=${nextTrim.length})`,
+        );
+      }
+      if (isPanIdentityName(nl) && isValidIndianPan(nextTrim.toUpperCase())) {
+        resolvedPan = nextTrim.toUpperCase();
+      }
+    }
+
+    if (changed) {
+      // Keep confirm-card readers in sync when API already sent DOB/name with the PAN.
+      const display: Record<string, string> = {...(h.panExportDisplayOverride ?? {})};
+      for (const key of ['temp_pan_no', 'pan_number', 'pan_no', 'dob', 'reference_dob', 'pan_name', 'name']) {
+        const v = formNotifier.formData[key];
+        if (v != null && toStr(v).trim().length > 0) display[key] = toStr(v).trim();
+      }
+      if (Object.keys(display).length > 0) {
+        h.panExportDisplayOverride = display;
+        h.panExportUiEpoch += 1;
+      }
+    }
+
+    if (resolvedPan == null) {
+      const fromForm = readFormPanNumber();
+      if (isValidIndianPan(fromForm)) resolvedPan = fromForm;
+    }
+    return resolvedPan;
   }
 
   function readFormPanDob(): string {
@@ -5334,7 +5468,11 @@ export function HomePage(props: Props) {
     let pan = (opts.pan ?? readFormPanNumber()).trim().toUpperCase();
     if (!isValidIndianPan(pan)) {
       const ud = CF.userDetailsDataMap(store.userDetails);
-      const fromUd = toStr(ud?.pan_number ?? ud?.temp_pan_no ?? '').trim().toUpperCase();
+      const fromUd = toStr(
+        ud?.pan_number ?? ud?.temp_pan_no ?? ud?.pan_no ?? ud?.pan_number2 ?? '',
+      )
+        .trim()
+        .toUpperCase();
       if (isValidIndianPan(fromUd)) pan = fromUd;
     }
     if (!isValidIndianPan(pan)) {
@@ -5511,7 +5649,7 @@ export function HomePage(props: Props) {
     }
   }
 
-  /** On PAN / detailspan step enter: fetch if PAN known but DOB missing. */
+  /** On PAN / detailspan step enter: seed API values, then export-data for any gaps. */
   function schedulePanExportIfNeeded(s: AppStore): void {
     const step = submitValidationStep(s);
     if (!isPanKycStep(step.position, step.pageLabel) && !KD.isDetailspanKycStep(step.position, step.pageLabel)) {
@@ -5525,7 +5663,28 @@ export function HomePage(props: Props) {
     h.panExportStepKey = stepKey;
     postFrame.push(() => {
       if (!mounted()) return;
-      void maybeFetchPanExportData();
+      void (async () => {
+        const active = getActiveFields(s);
+        const list = (active?.fields as any[] | null | undefined) ?? [];
+        // 1) Seed dropoff `value` (KTNPS3781J / DOB / name) or prepopulate sources.
+        let pan = applyPanStepPrepopulateFromSources(s, list);
+        if (s.userDetails == null) {
+          await s.fetchUserDetails();
+          if (!mounted()) return;
+          pan = applyPanStepPrepopulateFromSources(s, list) ?? pan;
+        }
+        if (mounted()) rerender();
+
+        // 2) If PAN is known (prepopulated) but DOB/name missing → fetch via panapi.
+        //    If API already sent all three values, maybeFetchPanExportData no-ops.
+        const panForFetch = pan ?? readFormPanNumber();
+        debugPrint(
+          `[HomePage] PAN step after seed pan=${isValidIndianPan(panForFetch) ? panForFetch : '(none)'} dobLen=${readFormPanDob().length} nameLen=${readFormPanName().length}`,
+        );
+        await maybeFetchPanExportData({
+          pan: isValidIndianPan(panForFetch) ? panForFetch : null,
+        });
+      })();
     });
   }
 
@@ -7927,6 +8086,75 @@ export function HomePage(props: Props) {
     formNotifier.handleChange('emailId', e, {validationType: 'email'});
   }
 
+  function nameFromGoogleIdToken(idToken: string | null | undefined): string {
+    if (idToken == null || idToken.length === 0) return '';
+    const firstDot = idToken.indexOf('.');
+    const secondDot = idToken.indexOf('.', firstDot + 1);
+    if (firstDot <= 0 || secondDot <= firstDot) return '';
+    const segment = idToken.substring(firstDot + 1, secondDot);
+    const pad = (4 - (segment.length % 4)) % 4;
+    const padded = segment + '='.repeat(pad);
+    try {
+      const std = padded.replace(/-/g, '+').replace(/_/g, '/');
+      const decoded = JSON.parse(utf8Decode(base64ToBytes(std)));
+      if (decoded == null || typeof decoded !== 'object') return '';
+      const full = toStr((decoded as AnyMap).name ?? '').trim();
+      if (full.length > 0) return full;
+      const given = toStr((decoded as AnyMap).given_name ?? '').trim();
+      const family = toStr((decoded as AnyMap).family_name ?? '').trim();
+      return [given, family].filter(Boolean).join(' ').trim();
+    } catch {
+      return '';
+    }
+  }
+
+  /** Reliable fallback when SDK/Firebase leave display name null. */
+  async function fetchGoogleUserInfoName(
+    accessToken: string | null | undefined,
+  ): Promise<string> {
+    const token = (accessToken ?? '').trim();
+    if (token.length === 0) return '';
+    try {
+      const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        method: 'GET',
+        headers: {Authorization: `Bearer ${token}`, Accept: 'application/json'},
+      });
+      const raw = await res.text();
+      if (!res.ok) {
+        debugPrint(`[GoogleSignIn] userinfo HTTP ${res.status}: ${raw.slice(0, 180)}`);
+        return '';
+      }
+      let json: AnyMap | null = null;
+      try {
+        const parsed = JSON.parse(raw);
+        json = isMap(parsed) ? parsed : null;
+      } catch {
+        json = null;
+      }
+      debugPrint(`[GoogleSignIn] userinfo=${raw.slice(0, 300)}`);
+      if (json == null) return '';
+      const full = toStr(json.name ?? '').trim();
+      if (full.length > 0) return full;
+      return [toStr(json.given_name ?? ''), toStr(json.family_name ?? '')]
+        .map(s => s.trim())
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+    } catch (e) {
+      debugPrint(`[GoogleSignIn] userinfo error: ${e}`);
+      return '';
+    }
+  }
+
+  function applyGoogleCustomerNameToForm(name: string): void {
+    const trimmed = name.trim();
+    debugPrint(`[GoogleSignIn] apply customer_name1="${trimmed || '(empty)'}"`);
+    if (trimmed.length === 0) return;
+    // Persist for email continue body — same pattern as googlesigninmail.
+    h.persistedGoogleCustomerName = trimmed;
+    formNotifier.formData.customer_name1 = trimmed;
+  }
+
   async function handleGoogleSignIn(): Promise<void> {
     if (h.googleSignInLoading) return;
     setState(() => {
@@ -7934,7 +8162,8 @@ export function HomePage(props: Props) {
     });
     try {
       GoogleSignin.configure({
-        scopes: ['email', 'profile'],
+        // openid+profile needed so idToken / userinfo include the account display name.
+        scopes: ['openid', 'profile', 'email'],
         // Web client ID is required so Google returns an ID token for Firebase Auth.
         webClientId: DefaultFirebaseOptions.googleOAuthWebClientId,
         iosClientId: DefaultFirebaseOptions.ios.iosClientId || undefined,
@@ -7950,7 +8179,13 @@ export function HomePage(props: Props) {
         });
         return;
       }
-      const selectedAccountEmail = signInResult.data.user.email;
+      const googleUser = signInResult.data.user;
+      const selectedAccountEmail = googleUser.email;
+      const googleProfileName = toStr(
+        googleUser.name ||
+          [googleUser.givenName, googleUser.familyName].filter(Boolean).join(' ') ||
+          '',
+      ).trim();
 
       const tokens = await GoogleSignin.getTokens();
       const idToken = signInResult.data.idToken ?? tokens.idToken;
@@ -7961,6 +8196,24 @@ export function HomePage(props: Props) {
           gravity: 'TOP',
         });
         return;
+      }
+      const idTokenName = nameFromGoogleIdToken(idToken);
+      let userInfoName = await fetchGoogleUserInfoName(tokens.accessToken);
+      // Cached Google sessions sometimes lack profile scope → name stays null; force-add + retry.
+      if (
+        userInfoName.length === 0 &&
+        googleProfileName.length === 0 &&
+        idTokenName.length === 0
+      ) {
+        try {
+          await GoogleSignin.addScopes({
+            scopes: ['profile', 'https://www.googleapis.com/auth/userinfo.profile'],
+          });
+          const scopedTokens = await GoogleSignin.getTokens();
+          userInfoName = await fetchGoogleUserInfoName(scopedTokens.accessToken);
+        } catch (scopeErr) {
+          debugPrint(`[GoogleSignIn] addScopes/userinfo retry failed: ${scopeErr}`);
+        }
       }
       const credential = GoogleAuthProvider.credential(idToken, tokens.accessToken);
       const userCredential = await signInWithCredential(getAuth(), credential);
@@ -7973,12 +8226,46 @@ export function HomePage(props: Props) {
         return;
       }
 
+      const currentUser = GoogleSignin.getCurrentUser();
+      const currentUserName = toStr(
+        currentUser?.user?.name ||
+          [currentUser?.user?.givenName, currentUser?.user?.familyName]
+            .filter(Boolean)
+            .join(' ') ||
+          '',
+      ).trim();
+      const firebaseName = toStr(userCredential.user?.displayName ?? '').trim();
+      const customerName = (
+        googleProfileName ||
+        userInfoName ||
+        currentUserName ||
+        idTokenName ||
+        firebaseName
+      ).trim();
+
+      debugPrint(
+        `[GoogleSignIn] profile=${JSON.stringify({
+          email,
+          googleUserName: googleUser.name,
+          givenName: googleUser.givenName,
+          familyName: googleUser.familyName,
+          userInfoName,
+          idTokenName,
+          firebaseName,
+          resolvedCustomerName: customerName,
+        })}`,
+      );
+
       h.persistedEmailForOtp = email;
       // Backend continue expects these keys with Google email flow.
       h.googleSignInSubmitPending = true;
       formNotifier.formData.isgooglesignin = 'yes';
       formNotifier.formData.googlesigninmail = email;
+      applyGoogleCustomerNameToForm(customerName);
       applyPersistedEmailToForm();
+      if (customerName.length === 0) {
+        debugPrint('[GoogleSignIn] WARNING: customer_name1 still empty after all name sources');
+      }
       if (mounted()) {
         setState(() => {
           h.googleSignInLoading = false;
@@ -7988,9 +8275,9 @@ export function HomePage(props: Props) {
         msg: 'Google sign-in successful',
         gravity: 'TOP',
       });
-      // Web/app UX: Google success → autofill email → continue API with Google keys.
+      // Web/app UX: Google success → autofill email → continue API with Google keys + customer_name1.
       debugPrint(
-        `[GoogleSignIn] autofilled ${email} — continue with isgooglesignin=yes googlesigninmail=${email}`,
+        `[GoogleSignIn] autofilled ${email} customer_name1=${customerName || '(empty)'} persisted=${h.persistedGoogleCustomerName} — continue`,
       );
       await handleCommonSubmit(false);
       return;
