@@ -1,3 +1,5 @@
+import {KycTheme} from './kycTheme';
+
 /**
  * Pixel layout tokens from Figma 1FC Concierge
  * https://www.figma.com/design/CLA5QXdDGbVQAGkD2Tv0vg/1FC?node-id=17-801
@@ -33,7 +35,7 @@ export const OnboardingLayout = {
     marginTop: 4,
     fontSize: 13,
     lineHeight: 18,
-    color: '#526C64',
+    color: KycTheme.textSecondary,
     fontWeight: '500' as const,
   },
 
@@ -48,7 +50,7 @@ export const OnboardingLayout = {
     padV: 10,
     labelSize: 11,
     labelLineHeight: 15,
-    labelColor: '#526C64',
+    labelColor: KycTheme.textSecondary,
     valueSize: 17,
     valueLineHeight: 22,
     valueTracking: -0.4,
@@ -109,21 +111,21 @@ export const OnboardingLayout = {
     phoneEmailLineHeight: 16,
     copyrightSize: 10,
     copyrightLineHeight: 14,
-    copyrightColor: '#BDCECA',
-    dividerColor: '#BDCECA',
+    copyrightColor: KycTheme.footerMuted,
+    dividerColor: KycTheme.footerMuted,
   },
 
   colors: {
-    primary: '#155653',
-    primaryBtn: '#155653',
-    footerBg: '#093C3D',
-    arrowAccent: '#D6DF91',
-    text: '#123F3D',
-    textSecondary: '#526C64',
-    change: '#155653',
+    primary: KycTheme.primary,
+    primaryBtn: KycTheme.button.backgroundColor,
+    footerBg: KycTheme.primaryDark,
+    arrowAccent: KycTheme.brandAccent,
+    text: KycTheme.textPrimary,
+    textSecondary: KycTheme.textSecondary,
+    change: KycTheme.primary,
     card: '#F4F4F4',
     border: '#E5E7EB',
     white: '#FFFFFF',
-    pageBg: '#FAFAF5',
+    pageBg: KycTheme.background,
   },
 } as const;

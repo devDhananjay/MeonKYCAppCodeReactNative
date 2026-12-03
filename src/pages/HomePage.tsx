@@ -2721,7 +2721,7 @@ export function HomePage(props: Props) {
           name={name}
           displayName={field.displayName ?? name}
           type={type}
-          secureNumeric={isBankAccountNumberInput}
+          numericAccountNumber={isBankAccountNumberInput ? (lowerName === 'account_number' ? 'masked' : 'visible') : undefined}
           fileType={field.fileType as any[] | null | undefined}
           size={field.size}
           mandatory={field.mandatory === true}
@@ -7421,7 +7421,7 @@ export function HomePage(props: Props) {
       isSendOtpDisabled(position, pageLabel) ||
       nomineeBlocksSubmit;
 
-    const isFnoActivationStep = isAuth && position === 'activate_fno';
+    const isFnoActivationStep = isAuth && (position === 'activate_fno' || pageLabel === 'activate_fno');
     const fnoField = isFnoActivationStep
       ? visibleFieldsForDisplay.find(f => {
           const name = (toStrOrNull(f.name) ?? '').trim();
@@ -7437,15 +7437,17 @@ export function HomePage(props: Props) {
     const fnoOptions = Array.isArray(fnoField?.values) ? fnoField.values : [];
     const fnoChoices = new Map<boolean, string>();
     for (const option of fnoOptions) {
-      const label = toStr(isMap(option) ? option.label ?? option.value ?? '' : option);
-      const value = toStr(isMap(option) ? option.value ?? option.label ?? '' : option);
+      const label =
+        toStrOrNull(isMap(option) ? option.label ?? option.displayName ?? option.text ?? option.value : option) ?? '';
+      const value = toStrOrNull(isMap(option) ? option.key ?? option.value ?? option.label : option) ?? '';
       const choice = [label, value].find(text => /^(yes|no|y|n)$/i.test(text.trim()));
-      if (choice != null) fnoChoices.set(/^y/i.test(choice.trim()), value);
+      if (choice != null && value.trim().length > 0) fnoChoices.set(/^y/i.test(choice.trim()), value);
     }
     const useCompletionLayout =
       fnoField != null &&
       fnoOptions.length === 2 &&
       fnoChoices.size === 2 &&
+      fnoChoices.get(true) !== fnoChoices.get(false) &&
       !formNotifier.editableFieldsList.some(e => isMap(e) && e.name === fnoField.name);
 
     const rowsArgs = {
@@ -7469,58 +7471,45 @@ export function HomePage(props: Props) {
         : buildSequencedFormRowsWithStandingExpansion(rowsArgs);
 
     if (useCompletionLayout) {
-      const proceedWithFno = () => {
-        const value = fnoChoices.get(true);
+      const submitFnoChoice = (activate: boolean) => {
+        const value = fnoChoices.get(activate);
         if (value == null || h.submitLoading || h.logoutLoading) return;
         formNotifier.handleChange(fnoField.name, value, {
-          type: toStrOrNull(fnoField.type) ?? 'select',
+          type: 'select',
           validationType: toStrOrNull(fnoField.validation),
           validateWith: toStrOrNull(fnoField.validateWith),
         });
         rerender();
         submitPrimaryAction({isAuth, position, pageLabel});
       };
+      const fnoSubmitDisabled = submitCtaDisabled || h.logoutLoading;
 
       return {
         useCompletionLayout,
         stickyFooter: null,
         content: (
-          <KycCompletionCard>
-            <Text
-              style={{
-                marginTop: KycTheme.spacingLg,
-                fontSize: KycTheme.fontSizeBody,
-                fontWeight: '600',
-                color: KycTheme.textPrimary,
-                textAlign: 'center',
-              }}>
-              Do you want to activate F&O?
-            </Text>
+          <KycCompletionCard
+            showThankYou={false}
+            message="Your account details have been submitted successfully. You're one step closer to starting your trading journey."
+            description="Would you like to continue with the activation of the Futures &amp; Options (F&amp;O) segment?">
             {formRows.length > 0 ? (
               <View style={{alignSelf: 'stretch', marginTop: KycTheme.spacingLg}}>{formRows}</View>
             ) : null}
             <View style={{alignSelf: 'stretch', marginTop: KycTheme.spacing3xl, gap: KycTheme.spacingSm}}>
               <ElevatedButton
                 fullWidth
-                label="Proceed F&O"
+                label="Continue with F&O"
                 backgroundColor={KycTheme.black}
                 loading={h.submitLoading}
-                onPress={submitCtaDisabled || h.logoutLoading ? null : proceedWithFno}
+                onPress={fnoSubmitDisabled ? null : () => submitFnoChoice(true)}
               />
               <OutlinedButton
                 fullWidth
                 minHeight={KycTheme.button.minHeight}
                 foregroundColor={KycTheme.black}
                 borderColor={KycTheme.black}
-                label="Back Home"
-                onPress={
-                  submitCtaDisabled || h.logoutLoading
-                    ? null
-                    : () => {
-                        if (h.submitLoading || h.logoutLoading) return;
-                        void clearSessionAndRestart({callLogoutApi: false});
-                      }
-                }
+                label="Maybe Later"
+                onPress={fnoSubmitDisabled ? null : () => submitFnoChoice(false)}
               />
             </View>
           </KycCompletionCard>

@@ -9,7 +9,7 @@ interface KycBrandHeaderProps {
 }
 
 /**
- * Brand header: white bar + 1FCTrade logo left.
+ * White header with the StocKart logo on the left.
  */
 export function KycBrandHeader({trailing}: KycBrandHeaderProps) {
   const insets = useSafeAreaInsets();

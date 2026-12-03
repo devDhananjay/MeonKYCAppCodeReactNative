@@ -3,7 +3,6 @@ import {Linking, Pressable, Text, View} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {KycTheme} from '../theme/kycTheme';
 
-/** Dark-green support footer from Figma 1FC Concierge. */
 export function KycSupportFooter() {
   const insets = useSafeAreaInsets();
   return (
@@ -22,7 +21,7 @@ export function KycSupportFooter() {
             {KycTheme.supportPhone}
           </Text>
         </Pressable>
-        <View style={{width: 1, height: 12, backgroundColor: '#BDCECA'}} />
+        <View style={{width: 1, height: 12, backgroundColor: KycTheme.footerMuted}} />
         <Pressable onPress={() => void Linking.openURL(`mailto:${KycTheme.supportEmail}`)}>
           <Text style={{fontSize: 11, lineHeight: 16, color: '#FFFFFF', fontWeight: '400'}}>
             {KycTheme.supportEmail}
@@ -34,7 +33,7 @@ export function KycSupportFooter() {
           textAlign: 'center',
           fontSize: 10,
           lineHeight: 14,
-          color: '#BDCECA',
+          color: KycTheme.footerMuted,
           fontWeight: '400',
         }}>
         {KycTheme.copyright}

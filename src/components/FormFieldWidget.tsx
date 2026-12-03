@@ -5,6 +5,7 @@ import {
   ActivityIndicator,
   Image,
   Modal,
+  NativeModules,
   PanResponder,
   Platform,
   Pressable,
@@ -17,7 +18,7 @@ import {
 } from 'react-native';
 import Svg, {Path} from 'react-native-svg';
 import {PdfPasswordCheckStatus, PdfPasswordService} from '../services/pdfPasswordService';
-import {KycTheme, MaterialColors} from '../theme/kycTheme';
+import {KycTheme, MaterialColors, withOpacity} from '../theme/kycTheme';
 import {isPickedFile, PickedFile} from '../types/pickedFile';
 import {kraDetailsContinueWithKraChoiceField} from '../utils/conditionalFlow';
 import {AnyMap, intTryParse, toStr, toStrOrNull} from '../utils/dartHelpers';
@@ -127,7 +128,7 @@ export interface FormFieldWidgetProps {
   urlCompany?: string | null;
   workflowKey?: string | null;
   disable?: boolean;
-  secureNumeric?: boolean;
+  numericAccountNumber?: 'masked' | 'visible';
   /** When [validation] is `googleSignIn`, invoked instead of the empty stub. */
   onGoogleSignIn?: (() => Promise<void>) | null;
   googleSignInLoading?: boolean;
@@ -425,7 +426,7 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
     urlCompany,
     workflowKey,
     disable = false,
-    secureNumeric = false,
+    numericAccountNumber,
     onGoogleSignIn,
     googleSignInLoading = false,
     apiFieldMeta,
@@ -1420,6 +1421,10 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
 
   const buildPassword = () => {
     const iconName = fieldIconName();
+    const isAccountNumber = numericAccountNumber != null;
+    const showAccountNumber = numericAccountNumber === 'visible';
+    const accountNumberKeyboard =
+      Platform.OS === 'android' && showAccountNumber ? NativeModules.AccountNumberKeyboard : undefined;
     return (
       <View>
         <Label text={displayName} mandatory={mandatory} />
@@ -1427,7 +1432,7 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
           focused={focused}
           prefix={iconName ? <PrefixIcon name={iconName} /> : null}
           suffix={
-            secureNumeric ? null : (
+            isAccountNumber ? null : (
               <Pressable
                 onPress={() => setShowPassword(v => !v)}
                 style={{width: 48, height: 48, alignItems: 'center', justifyContent: 'center'}}>
@@ -1438,11 +1443,19 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
           <TextInput
             ref={inputRef}
             value={text}
-            secureTextEntry={secureNumeric || !showPassword}
-            keyboardType={secureNumeric ? 'number-pad' : undefined}
-            editable={secureNumeric ? !disable : undefined}
+            secureTextEntry={isAccountNumber ? !showAccountNumber || accountNumberKeyboard != null : !showPassword}
+            keyboardType={isAccountNumber ? 'number-pad' : undefined}
+            onLayout={
+              accountNumberKeyboard == null
+                ? undefined
+                : () => {
+                    const tag = inputRef.current == null ? null : findNodeHandle(inputRef.current);
+                    if (tag != null) accountNumberKeyboard.showDigits(tag);
+                  }
+            }
+            editable={isAccountNumber ? !disable : undefined}
             onChangeText={v => {
-              const next = secureNumeric ? v.replace(/\D/g, '') : v;
+              const next = isAccountNumber ? v.replace(/\D/g, '') : v;
               setText(next);
               onChange(name, next);
             }}
@@ -1452,9 +1465,10 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
             placeholderTextColor={KycTheme.textSecondary}
             autoCapitalize="none"
             autoCorrect={false}
+            autoComplete={isAccountNumber ? 'off' : undefined}
             style={[
               textColorStyle,
-              {flex: 1, paddingVertical: 14, paddingLeft: iconName ? 0 : 16, paddingRight: secureNumeric ? 16 : 0},
+              {flex: 1, paddingVertical: 14, paddingLeft: iconName ? 0 : 16, paddingRight: isAccountNumber ? 16 : 0},
             ]}
           />
         </InputShell>
@@ -1516,7 +1530,7 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
                     borderRadius: 10,
                     borderWidth: 1,
                     borderColor: selected ? KycTheme.primary : '#D1D5DB',
-                    backgroundColor: selected ? 'rgba(21,86,83,0.08)' : '#FFFFFF',
+                    backgroundColor: selected ? withOpacity(KycTheme.primary, 0.08) : '#FFFFFF',
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}>
@@ -1622,7 +1636,7 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
                         paddingHorizontal: 16,
                         paddingVertical: 10,
                         justifyContent: 'center',
-                        backgroundColor: selected ? 'rgba(21,86,83,0.08)' : 'transparent',
+                        backgroundColor: selected ? withOpacity(KycTheme.primary, 0.08) : 'transparent',
                       }}>
                       <Text
                         numberOfLines={menuMaxLines}
@@ -2307,7 +2321,7 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
 
   // Trading experience always uses Groww 2-col square chip grid (any API type).
   let field: React.ReactNode;
-  if (secureNumeric) {
+  if (numericAccountNumber != null) {
     field = buildPassword();
   } else if (isTradingExperienceField) {
     field = buildTradingExperienceGrid();

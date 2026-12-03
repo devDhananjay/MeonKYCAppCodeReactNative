@@ -3,7 +3,17 @@ import {Text, View} from 'react-native';
 import {KycTheme} from '../theme/kycTheme';
 import {MaterialIcon} from './MaterialIcon';
 
-export function KycCompletionCard({children}: {children: React.ReactNode}) {
+export function KycCompletionCard({
+  children,
+  message = 'Your account details have been submitted successfully.',
+  description = 'Kindly log in to your account and complete the account opening and OTP verification process. Your login credentials have been sent to your registered email address.',
+  showThankYou = true,
+}: {
+  children: React.ReactNode;
+  message?: string;
+  description?: string;
+  showThankYou?: boolean;
+}) {
   return (
     <View
       style={{
@@ -54,18 +64,22 @@ export function KycCompletionCard({children}: {children: React.ReactNode}) {
 
         <View style={{height: KycTheme.spacingXl}} />
 
-        <Text
-          style={{
-            fontSize: KycTheme.fontSizeHero,
-            fontWeight: '700',
-            color: KycTheme.textPrimary,
-            letterSpacing: -0.4,
-            textAlign: 'center',
-          }}>
-          Thank You!
-        </Text>
+        {showThankYou ? (
+          <>
+            <Text
+              style={{
+                fontSize: KycTheme.fontSizeHero,
+                fontWeight: '700',
+                color: KycTheme.textPrimary,
+                letterSpacing: -0.4,
+                textAlign: 'center',
+              }}>
+              Thank You!
+            </Text>
 
-        <View style={{height: KycTheme.spacingSm}} />
+            <View style={{height: KycTheme.spacingSm}} />
+          </>
+        ) : null}
 
         <Text
           style={{
@@ -75,7 +89,7 @@ export function KycCompletionCard({children}: {children: React.ReactNode}) {
             textAlign: 'center',
             lineHeight: 22,
           }}>
-          Your account details have been submitted successfully.
+          {message}
         </Text>
 
         <View style={{height: KycTheme.spacingLg}} />
@@ -88,8 +102,7 @@ export function KycCompletionCard({children}: {children: React.ReactNode}) {
             textAlign: 'center',
             lineHeight: 22,
           }}>
-          Kindly log in to your account and complete the account opening and OTP verification
-          process. Your login credentials have been sent to your registered email address.
+          {description}
         </Text>
         {children}
       </View>

@@ -3,14 +3,14 @@
  * Port of lib/config/env_config.dart
  */
 export const EnvConfig = {
-  // Must match web KYC host (browser: https://live.meon.co.in/onefc/inapp_kyc)
+  // Must match the StocKart web KYC host.
   apiUrlLocal: 'https://live.meon.co.in',
   apiUrl: 'https://live.meon.co.in',
   ssoSecretKey: '',
 
   /** Default company and workflow (static for now) */
-  companyName: 'onefc',
-  workflowName: 'inapp_kyc',
+  companyName: 'STOCKART',
+  workflowName: 'individual_uat',
 
   /**
    * Meon PAN export-data (panapi.meon.co.in) — used when PAN/DOB are not

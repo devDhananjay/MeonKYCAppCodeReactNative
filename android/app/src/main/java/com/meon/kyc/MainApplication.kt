@@ -19,6 +19,7 @@ class MainApplication : Application(), ReactApplication {
           add(PaymentPackage())
           add(PhoneHintPackage())
           add(SmsOtpPackage())
+          add(AccountNumberKeyboardPackage())
         },
     )
   }

@@ -304,7 +304,7 @@ export function KycCheckbox({
         borderRadius: KycTheme.radiusCheck,
         borderWidth: value ? 0 : borderWidth,
         borderColor: disabled ? '#C5D0CE' : borderColor,
-        backgroundColor: value ? (disabled ? '#9BB3B1' : activeColor) : 'transparent',
+        backgroundColor: value ? (disabled ? KycTheme.buttonDisabledPurple : activeColor) : 'transparent',
         alignItems: 'center',
         justifyContent: 'center',
         opacity: disabled && !value ? 0.55 : 1,

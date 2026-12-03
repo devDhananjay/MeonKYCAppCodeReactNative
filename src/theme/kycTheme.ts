@@ -1,44 +1,43 @@
 import {ViewStyle} from 'react-native';
 import {AppFonts} from './fonts';
 
-/**
- * Design tokens — 1FC Concierge / STOCKART
- * Primary teal #155653, soft grey inputs, lime CTA arrow #D6DF91.
- * Typography: Poppins.
- */
+const stockartBlue = '#004AAD';
+const stockartBlack = '#000000';
+
 export const KycTheme = {
-  primary: '#155653',
-  primaryDark: '#093C3D',
-  primaryLight: '#1A6B67',
+  primary: stockartBlue,
+  primaryDark: '#002C67',
+  primaryLight: '#2468C4',
 
   fontRegular: AppFonts.regular,
   fontMedium: AppFonts.medium,
   fontBold: AppFonts.bold,
   fontExtraBold: AppFonts.extraBold,
 
-  headerDarkPurple: '#155653',
-  buttonEnabledPurple: '#155653',
-  buttonDisabledPurple: '#9BB3B1',
+  headerDarkPurple: stockartBlue,
+  buttonEnabledPurple: stockartBlue,
+  buttonDisabledPurple: '#9EAEC4',
 
   background: '#FFFFFF',
   surface: '#FFFFFF',
   inputFill: '#F4F4F4',
-  textPrimary: '#123F3D',
-  textSecondary: '#526C64',
+  textPrimary: stockartBlack,
+  textSecondary: '#565D68',
   border: '#E5E7EB',
-  linkBlue: '#2563EB',
+  linkBlue: stockartBlue,
   success: '#22C55E',
   white: '#FFFFFF',
-  black: '#000000',
+  black: stockartBlack,
   red: '#F44336',
   transparent: 'transparent',
 
-  brandName: '1FCTrade',
-  brandAccent: '#D6DF91',
-  supportPhone: '+91 86557 02390',
-  supportPhoneTel: '+918655702390',
-  supportEmail: 'support@1fcsecurities.com',
-  copyright: '© 2026 1FC Securities Pvt Ltd',
+  brandName: 'StocKart',
+  brandAccent: '#B8D5FF',
+  footerMuted: '#C5D3E7',
+  supportPhone: '+91 522 4026981',
+  supportPhoneTel: '+915224026981',
+  supportEmail: 'support@stockart.co.in',
+  copyright: '© 2026 KSN Credence Commodities Trading Pvt. Ltd.',
 
   /** Design frame — 1FC Concierge */
   frameWidth: 390,
@@ -91,7 +90,7 @@ export const KycTheme = {
   input: {
     borderRadius: 12,
     borderColor: '#E5E7EB',
-    focusedBorderColor: '#155653',
+    focusedBorderColor: stockartBlue,
     focusedBorderWidth: 1.5,
     errorBorderColor: '#F44336',
     paddingHorizontal: 16,
@@ -103,7 +102,7 @@ export const KycTheme = {
   },
 
   button: {
-    backgroundColor: '#155653',
+    backgroundColor: stockartBlue,
     color: '#FFFFFF',
     paddingVertical: 16,
     paddingHorizontal: 20,

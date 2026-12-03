@@ -9,6 +9,7 @@ import {
   View,
 } from 'react-native';
 import Svg, {Path, Rect} from 'react-native-svg';
+import {KycTheme} from '../../theme/kycTheme';
 import {OnboardingLayout as L} from '../../theme/onboardingLayout';
 import {AppAssets} from '../../utils/assets';
 import {ElevatedButton} from '../MaterialButtons';
@@ -31,14 +32,13 @@ function AcceptedCheck({size = L.terms.checkbox}: {size?: number}) {
   );
 }
 
-/** 1FCTrade logo badge */
 export function OnboardingLogo() {
   return (
     <Image
       source={AppAssets.brandLogo}
       style={{height: L.logo.height, width: L.logo.width}}
       resizeMode="contain"
-      accessibilityLabel="1FCTrade"
+      accessibilityLabel={KycTheme.brandName}
     />
   );
 }
@@ -560,8 +560,8 @@ export function OnboardingCta({
       loadingLabel="Please wait..."
       label={label}
       labelStyle={{fontSize: L.cta.labelSize}}
-      backgroundColor={inactive ? '#9BB3B1' : C.primaryBtn}
-      disabledBackgroundColor="#9BB3B1"
+      backgroundColor={inactive ? KycTheme.buttonDisabledPurple : C.primaryBtn}
+      disabledBackgroundColor={KycTheme.buttonDisabledPurple}
       onPress={inactive ? null : onPress}
     />
   );
@@ -579,7 +579,7 @@ export function OnboardingFooter() {
         alignItems: 'center',
       }}>
       <View style={{flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10}}>
-        <Pressable onPress={() => void Linking.openURL('tel:+918655702390')}>
+        <Pressable onPress={() => void Linking.openURL(`tel:${KycTheme.supportPhoneTel}`)}>
           <Text
             style={{
               fontSize: L.footer.phoneEmailSize,
@@ -587,11 +587,11 @@ export function OnboardingFooter() {
               color: '#FFFFFF',
               fontWeight: '400',
             }}>
-            +91 86557 02390
+            {KycTheme.supportPhone}
           </Text>
         </Pressable>
         <View style={{width: 1, height: 12, backgroundColor: L.footer.dividerColor}} />
-        <Pressable onPress={() => void Linking.openURL('mailto:support@1fcsecurities.com')}>
+        <Pressable onPress={() => void Linking.openURL(`mailto:${KycTheme.supportEmail}`)}>
           <Text
             style={{
               fontSize: L.footer.phoneEmailSize,
@@ -599,7 +599,7 @@ export function OnboardingFooter() {
               color: '#FFFFFF',
               fontWeight: '400',
             }}>
-            support@1fcsecurities.com
+            {KycTheme.supportEmail}
           </Text>
         </Pressable>
       </View>
@@ -611,7 +611,7 @@ export function OnboardingFooter() {
           color: L.footer.copyrightColor,
           fontWeight: '400',
         }}>
-        © 2026 1FC Securities Pvt Ltd
+        {KycTheme.copyright}
       </Text>
     </View>
   );
