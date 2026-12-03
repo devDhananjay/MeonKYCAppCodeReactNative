@@ -2236,6 +2236,10 @@ export function HomePage(props: Props) {
     return (position ?? '') === 'personal_details' || (pageLabel ?? '') === 'personal_details';
   }
 
+  function isRpdBankConfirmStep(position: string | null | undefined, pageLabel: string | null | undefined): boolean {
+    return position === 'rpd' || pageLabel?.toLowerCase() === 'rpd';
+  }
+
   /** When user returns from RPD via back, backend expects `rpd_return: true` on personal_details submit. */
   function applyRpdReturnFieldIfNeeded(s: AppStore, fieldList: any[]): void {
     const ctx = isMap(s.fieldsWithAuth) && isMap(s.fieldsWithAuth.context) ? s.fieldsWithAuth.context : null;
@@ -2669,7 +2673,9 @@ export function HomePage(props: Props) {
         ? false
         : CF.fetchedDataReviewFieldReadOnly(position, pageLabel, field);
     const isKraContinueChoice = CF.isKraDetailsStep(position, pageLabel) && CF.kraDetailsContinueWithKraChoiceField(field);
-    const disable = !isKraContinueChoice && (disableFromConditionalFlow || disableOnFetchedDataReview);
+    const isRpdBankConfirm = isRpdBankConfirmStep(position, pageLabel);
+    const disable =
+      isRpdBankConfirm || (!isKraContinueChoice && (disableFromConditionalFlow || disableOnFetchedDataReview));
 
     const isEmailStep = position === 'email' || position === 'emailid' || position === 'email_id' || label === 'email';
     const isEmailField =
@@ -2749,6 +2755,7 @@ export function HomePage(props: Props) {
           onGoogleSignIn={handleGoogleSignIn}
           googleSignInLoading={h.googleSignInLoading}
           onChange={(n: string, v: any) => {
+            if (isRpdBankConfirm) return;
             const f = fieldList.find(x => isMap(x) && x.name === n) ?? null;
             const previousValue = formNotifier.formData[n];
             const changedField: AnyMap = f ?? field;
@@ -2970,6 +2977,7 @@ export function HomePage(props: Props) {
       }
     }
     const position = toStrOrNull(ctx?.position)?.toLowerCase() ?? null;
+    const rpdEditChoice = data.is_edit;
     if (position === 'segments' && widget.company.toLowerCase() === 'bpwealth') {
       // Legacy BP Wealth card UI forced these; keep submit parity for that company only.
       data.mtf = false;
@@ -3005,6 +3013,11 @@ export function HomePage(props: Props) {
         position: nomineePos,
         pageLabel: nomineeLbl,
       });
+    }
+
+    // The RPD buttons own this choice even if the workflow hides the field.
+    if (isRpdBankConfirmStep(position, nomineeLbl) && (rpdEditChoice === 'yes' || rpdEditChoice === 'no')) {
+      data.is_edit = rpdEditChoice;
     }
 
     // Step filter drops companion keys like `{fileField}_pass` (not in API field list).
@@ -7069,6 +7082,7 @@ export function HomePage(props: Props) {
     }
 
     const isSegmentsScreen = position === 'segments';
+    const isRpdBankConfirm = isAuth && isRpdBankConfirmStep(position, pageLabel);
 
     if (kShowViewBrokeragePlan) {
       if (isSegmentsScreen) {
@@ -7237,7 +7251,7 @@ export function HomePage(props: Props) {
     }
 
     const pageId = toStrOrNull(ctx?.page?.id);
-    const pickedOtpField = pickOtpFieldForContext(visibleFields, position, pageId);
+    const pickedOtpField = isRpdBankConfirm ? null : pickOtpFieldForContext(visibleFields, position, pageId);
     const nomineeOptOutOtp = isNomineeOptOutOtpStep({
       fields: visibleFields,
       otpField: pickedOtpField,
@@ -7263,6 +7277,7 @@ export function HomePage(props: Props) {
 
     const visibleFieldsForDisplay = visibleFields.filter(f => {
       if (!isMap(f)) return false;
+      if (isRpdBankConfirm && f.name === 'is_edit') return false;
 
       // Login / mobile-entry: never show OTP digit boxes (only the phone field).
       if (isMobileLoginScreen && isOtpFormField(f)) {
@@ -7421,7 +7436,7 @@ export function HomePage(props: Props) {
       isSendOtpDisabled(position, pageLabel) ||
       nomineeBlocksSubmit;
 
-    const isFnoActivationStep = isAuth && position === 'activate_fno';
+    const isFnoActivationStep = isAuth && (position === 'activate_fno' || pageLabel === 'activate_fno');
     const fnoField = isFnoActivationStep
       ? visibleFieldsForDisplay.find(f => {
           const name = (toStrOrNull(f.name) ?? '').trim();
@@ -7437,15 +7452,17 @@ export function HomePage(props: Props) {
     const fnoOptions = Array.isArray(fnoField?.values) ? fnoField.values : [];
     const fnoChoices = new Map<boolean, string>();
     for (const option of fnoOptions) {
-      const label = toStr(isMap(option) ? option.label ?? option.value ?? '' : option);
-      const value = toStr(isMap(option) ? option.value ?? option.label ?? '' : option);
+      const label =
+        toStrOrNull(isMap(option) ? option.label ?? option.displayName ?? option.text ?? option.value : option) ?? '';
+      const value = toStrOrNull(isMap(option) ? option.key ?? option.value ?? option.label : option) ?? '';
       const choice = [label, value].find(text => /^(yes|no|y|n)$/i.test(text.trim()));
-      if (choice != null) fnoChoices.set(/^y/i.test(choice.trim()), value);
+      if (choice != null && value.trim().length > 0) fnoChoices.set(/^y/i.test(choice.trim()), value);
     }
     const useCompletionLayout =
       fnoField != null &&
       fnoOptions.length === 2 &&
       fnoChoices.size === 2 &&
+      fnoChoices.get(true) !== fnoChoices.get(false) &&
       !formNotifier.editableFieldsList.some(e => isMap(e) && e.name === fnoField.name);
 
     const rowsArgs = {
@@ -7469,58 +7486,45 @@ export function HomePage(props: Props) {
         : buildSequencedFormRowsWithStandingExpansion(rowsArgs);
 
     if (useCompletionLayout) {
-      const proceedWithFno = () => {
-        const value = fnoChoices.get(true);
+      const submitFnoChoice = (activate: boolean) => {
+        const value = fnoChoices.get(activate);
         if (value == null || h.submitLoading || h.logoutLoading) return;
         formNotifier.handleChange(fnoField.name, value, {
-          type: toStrOrNull(fnoField.type) ?? 'select',
+          type: 'select',
           validationType: toStrOrNull(fnoField.validation),
           validateWith: toStrOrNull(fnoField.validateWith),
         });
         rerender();
         submitPrimaryAction({isAuth, position, pageLabel});
       };
+      const fnoSubmitDisabled = submitCtaDisabled || h.logoutLoading;
 
       return {
         useCompletionLayout,
         stickyFooter: null,
         content: (
-          <KycCompletionCard>
-            <Text
-              style={{
-                marginTop: KycTheme.spacingLg,
-                fontSize: KycTheme.fontSizeBody,
-                fontWeight: '600',
-                color: KycTheme.textPrimary,
-                textAlign: 'center',
-              }}>
-              Do you want to activate F&O?
-            </Text>
+          <KycCompletionCard
+            showThankYou={false}
+            message="Your account details have been submitted successfully. You're one step closer to starting your trading journey."
+            description="Would you like to continue with the activation of the Futures &amp; Options (F&amp;O) segment?">
             {formRows.length > 0 ? (
               <View style={{alignSelf: 'stretch', marginTop: KycTheme.spacingLg}}>{formRows}</View>
             ) : null}
             <View style={{alignSelf: 'stretch', marginTop: KycTheme.spacing3xl, gap: KycTheme.spacingSm}}>
               <ElevatedButton
                 fullWidth
-                label="Proceed F&O"
+                label="Continue with F&O"
                 backgroundColor={KycTheme.black}
                 loading={h.submitLoading}
-                onPress={submitCtaDisabled || h.logoutLoading ? null : proceedWithFno}
+                onPress={fnoSubmitDisabled ? null : () => submitFnoChoice(true)}
               />
               <OutlinedButton
                 fullWidth
                 minHeight={KycTheme.button.minHeight}
                 foregroundColor={KycTheme.black}
                 borderColor={KycTheme.black}
-                label="Back Home"
-                onPress={
-                  submitCtaDisabled || h.logoutLoading
-                    ? null
-                    : () => {
-                        if (h.submitLoading || h.logoutLoading) return;
-                        void clearSessionAndRestart({callLogoutApi: false});
-                      }
-                }
+                label="Maybe Later"
+                onPress={fnoSubmitDisabled ? null : () => submitFnoChoice(false)}
               />
             </View>
           </KycCompletionCard>
@@ -7835,6 +7839,42 @@ export function HomePage(props: Props) {
                 }
           }
         />
+      );
+    } else if (isRpdBankConfirm) {
+      const submitBankChoice = (edit: 'yes' | 'no') => {
+        if (h.submitLoading || h.logoutLoading) return;
+        formNotifier.handleChange('is_edit', edit, {type: 'select'});
+        submitPrimaryAction({isAuth, position, pageLabel});
+      };
+      const bankChoiceDisabled = submitCtaDisabled || h.logoutLoading;
+      stickyActions = (
+        <View style={{gap: KycTheme.spacingSm}}>
+          <Text style={{textAlign: 'center', fontSize: KycTheme.fontSizeBody, fontWeight: '700', color: KycTheme.textPrimary}}>
+            Are your bank details correct?
+          </Text>
+          <View style={{flexDirection: 'row', alignItems: 'stretch', gap: KycTheme.spacingSm}}>
+            <View style={{flex: 1}}>
+              <OutlinedButton
+                fullWidth
+                minHeight={54}
+                paddingHorizontal={8}
+                label="No, change bank"
+                onPress={bankChoiceDisabled ? null : () => submitBankChoice('yes')}
+              />
+            </View>
+            <View style={{flex: 1}}>
+              <ElevatedButton
+                fullWidth
+                minHeight={54}
+                paddingHorizontal={8}
+                label="Yes, confirm"
+                loading={h.submitLoading}
+                disabledBackgroundColor={KycTheme.buttonDisabledPurple}
+                onPress={bankChoiceDisabled ? null : () => submitBankChoice('no')}
+              />
+            </View>
+          </View>
+        </View>
       );
     } else if (isPanOrAddressConfirm) {
       stickyActions = (

@@ -1427,7 +1427,7 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
           focused={focused}
           prefix={iconName ? <PrefixIcon name={iconName} /> : null}
           suffix={
-            secureNumeric ? null : (
+            secureNumeric || disable ? null : (
               <Pressable
                 onPress={() => setShowPassword(v => !v)}
                 style={{width: 48, height: 48, alignItems: 'center', justifyContent: 'center'}}>
@@ -1440,7 +1440,7 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
             value={text}
             secureTextEntry={secureNumeric || !showPassword}
             keyboardType={secureNumeric ? 'number-pad' : undefined}
-            editable={secureNumeric ? !disable : undefined}
+            editable={!disable}
             onChangeText={v => {
               const next = secureNumeric ? v.replace(/\D/g, '') : v;
               setText(next);
@@ -1979,19 +1979,23 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
           paddingHorizontal={12}
           paddingVertical={10}
           label={`${displayName}${mandatory ? ' *' : ''}`}
-          onPress={() => {
-            const popups = popupAfterSubmit ?? [];
-            if (popups.length > 0) {
-              const popupItem =
-                popups.find(p => p != null && typeof p === 'object' && !Array.isArray(p) && p.fieldName === name) ??
-                popups[0];
-              const popupData =
-                popupItem != null && typeof popupItem === 'object' && !Array.isArray(popupItem)
-                  ? {...(popupItem as AnyMap)}
-                  : {};
-              setPopup({popupData, fieldName: name});
-            }
-          }}
+          onPress={
+            disable
+              ? null
+              : () => {
+                  const popups = popupAfterSubmit ?? [];
+                  if (popups.length > 0) {
+                    const popupItem =
+                      popups.find(p => p != null && typeof p === 'object' && !Array.isArray(p) && p.fieldName === name) ??
+                      popups[0];
+                    const popupData =
+                      popupItem != null && typeof popupItem === 'object' && !Array.isArray(popupItem)
+                        ? {...(popupItem as AnyMap)}
+                        : {};
+                    setPopup({popupData, fieldName: name});
+                  }
+                }
+          }
         />
         <Modal visible={popup != null} transparent animationType="fade" onRequestClose={() => setPopup(null)}>
           {popup != null ? (
@@ -2369,7 +2373,7 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
         field = buildFile();
         break;
       case 'otp':
-        field = buildOtp();
+        field = disable ? buildText() : buildOtp();
         break;
       default:
         field = buildText();
