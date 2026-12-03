@@ -4,11 +4,13 @@ import {SafeAreaProvider} from 'react-native-safe-area-context';
 import {getApp} from '@react-native-firebase/app';
 import AppToast from './src/components/AppToast';
 import {AppConnectivityGate} from './src/components/AppConnectivityGate';
+import {StartupSplash} from './src/components/StartupSplash';
 import {AppNavigator} from './src/navigation/AppNavigator';
 import {ConnectivityProvider, useConnectivityRead} from './src/services/connectivityController';
 import {EnvConfig} from './src/config/env';
 import {StorageService} from './src/services/storageService';
 import {AppStoreProvider} from './src/store/appStore';
+import {KycTheme} from './src/theme/kycTheme';
 import {debugPrint} from './src/utils/debug';
 
 /**
@@ -32,7 +34,7 @@ function ConnectivityBootstrap({children}: {children: React.ReactNode}) {
       cancelled = true;
     };
   }, [connectivity]);
-  if (!ready) return <View style={{flex: 1, backgroundColor: '#10312E'}} />;
+  if (!ready) return <StartupSplash />;
   return <>{children}</>;
 }
 
@@ -60,12 +62,12 @@ export default function App() {
     };
   }, []);
 
-  if (!started) return <View style={{flex: 1, backgroundColor: '#10312E'}} />;
+  if (!started) return <StartupSplash />;
 
   return (
     <SafeAreaProvider>
-      <StatusBar barStyle="light-content" />
-      <View style={{flex: 1, backgroundColor: '#10312E'}}>
+      <StatusBar barStyle="dark-content" />
+      <View style={{flex: 1, backgroundColor: KycTheme.background}}>
         <AppStoreProvider>
           <ConnectivityProvider>
             <ConnectivityBootstrap>
