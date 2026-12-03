@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Leave room inside the circular mask applied to Android's launch icon. -->
+    <item android:width="288dp" android:height="288dp" android:drawable="@android:color/transparent" />
+    <item android:width="180dp" android:height="50dp" android:gravity="center">
+        <bitmap android:src="@drawable/stockart_launch_logo" android:gravity="fill" />
+    </item>
+</layer-list>

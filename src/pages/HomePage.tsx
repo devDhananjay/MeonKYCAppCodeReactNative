@@ -2236,6 +2236,10 @@ export function HomePage(props: Props) {
     return (position ?? '') === 'personal_details' || (pageLabel ?? '') === 'personal_details';
   }
 
+  function isRpdBankConfirmStep(position: string | null | undefined, pageLabel: string | null | undefined): boolean {
+    return position === 'rpd' || pageLabel?.toLowerCase() === 'rpd';
+  }
+
   /** When user returns from RPD via back, backend expects `rpd_return: true` on personal_details submit. */
   function applyRpdReturnFieldIfNeeded(s: AppStore, fieldList: any[]): void {
     const ctx = isMap(s.fieldsWithAuth) && isMap(s.fieldsWithAuth.context) ? s.fieldsWithAuth.context : null;
@@ -2669,7 +2673,9 @@ export function HomePage(props: Props) {
         ? false
         : CF.fetchedDataReviewFieldReadOnly(position, pageLabel, field);
     const isKraContinueChoice = CF.isKraDetailsStep(position, pageLabel) && CF.kraDetailsContinueWithKraChoiceField(field);
-    const disable = !isKraContinueChoice && (disableFromConditionalFlow || disableOnFetchedDataReview);
+    const isRpdBankConfirm = isRpdBankConfirmStep(position, pageLabel);
+    const disable =
+      isRpdBankConfirm || (!isKraContinueChoice && (disableFromConditionalFlow || disableOnFetchedDataReview));
 
     const isEmailStep = position === 'email' || position === 'emailid' || position === 'email_id' || label === 'email';
     const isEmailField =
@@ -2749,6 +2755,7 @@ export function HomePage(props: Props) {
           onGoogleSignIn={handleGoogleSignIn}
           googleSignInLoading={h.googleSignInLoading}
           onChange={(n: string, v: any) => {
+            if (isRpdBankConfirm) return;
             const f = fieldList.find(x => isMap(x) && x.name === n) ?? null;
             const previousValue = formNotifier.formData[n];
             const changedField: AnyMap = f ?? field;
@@ -2970,6 +2977,7 @@ export function HomePage(props: Props) {
       }
     }
     const position = toStrOrNull(ctx?.position)?.toLowerCase() ?? null;
+    const rpdEditChoice = data.is_edit;
     if (position === 'segments' && widget.company.toLowerCase() === 'bpwealth') {
       // Legacy BP Wealth card UI forced these; keep submit parity for that company only.
       data.mtf = false;
@@ -3005,6 +3013,11 @@ export function HomePage(props: Props) {
         position: nomineePos,
         pageLabel: nomineeLbl,
       });
+    }
+
+    // The RPD buttons own this choice even if the workflow hides the field.
+    if (isRpdBankConfirmStep(position, nomineeLbl) && (rpdEditChoice === 'yes' || rpdEditChoice === 'no')) {
+      data.is_edit = rpdEditChoice;
     }
 
     // Step filter drops companion keys like `{fileField}_pass` (not in API field list).
@@ -7069,6 +7082,7 @@ export function HomePage(props: Props) {
     }
 
     const isSegmentsScreen = position === 'segments';
+    const isRpdBankConfirm = isAuth && isRpdBankConfirmStep(position, pageLabel);
 
     if (kShowViewBrokeragePlan) {
       if (isSegmentsScreen) {
@@ -7237,7 +7251,7 @@ export function HomePage(props: Props) {
     }
 
     const pageId = toStrOrNull(ctx?.page?.id);
-    const pickedOtpField = pickOtpFieldForContext(visibleFields, position, pageId);
+    const pickedOtpField = isRpdBankConfirm ? null : pickOtpFieldForContext(visibleFields, position, pageId);
     const nomineeOptOutOtp = isNomineeOptOutOtpStep({
       fields: visibleFields,
       otpField: pickedOtpField,
@@ -7263,6 +7277,7 @@ export function HomePage(props: Props) {
 
     const visibleFieldsForDisplay = visibleFields.filter(f => {
       if (!isMap(f)) return false;
+      if (isRpdBankConfirm && f.name === 'is_edit') return false;
 
       // Login / mobile-entry: never show OTP digit boxes (only the phone field).
       if (isMobileLoginScreen && isOtpFormField(f)) {
@@ -7824,6 +7839,42 @@ export function HomePage(props: Props) {
                 }
           }
         />
+      );
+    } else if (isRpdBankConfirm) {
+      const submitBankChoice = (edit: 'yes' | 'no') => {
+        if (h.submitLoading || h.logoutLoading) return;
+        formNotifier.handleChange('is_edit', edit, {type: 'select'});
+        submitPrimaryAction({isAuth, position, pageLabel});
+      };
+      const bankChoiceDisabled = submitCtaDisabled || h.logoutLoading;
+      stickyActions = (
+        <View style={{gap: KycTheme.spacingSm}}>
+          <Text style={{textAlign: 'center', fontSize: KycTheme.fontSizeBody, fontWeight: '700', color: KycTheme.textPrimary}}>
+            Are your bank details correct?
+          </Text>
+          <View style={{flexDirection: 'row', alignItems: 'stretch', gap: KycTheme.spacingSm}}>
+            <View style={{flex: 1}}>
+              <OutlinedButton
+                fullWidth
+                minHeight={54}
+                paddingHorizontal={8}
+                label="No, change bank"
+                onPress={bankChoiceDisabled ? null : () => submitBankChoice('yes')}
+              />
+            </View>
+            <View style={{flex: 1}}>
+              <ElevatedButton
+                fullWidth
+                minHeight={54}
+                paddingHorizontal={8}
+                label="Yes, confirm"
+                loading={h.submitLoading}
+                disabledBackgroundColor={KycTheme.buttonDisabledPurple}
+                onPress={bankChoiceDisabled ? null : () => submitBankChoice('no')}
+              />
+            </View>
+          </View>
+        </View>
       );
     } else if (isPanOrAddressConfirm) {
       stickyActions = (
