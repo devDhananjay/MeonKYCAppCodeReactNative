@@ -62,6 +62,7 @@ import {MaterialColors} from '../theme/kycTheme';
 import {base64ToBytes, utf8Decode} from '../utils/base64';
 import {DefaultFirebaseOptions} from '../config/firebaseOptions';
 import {KycLayout} from '../components/KycLayout';
+import {KycCompletionCard} from '../components/KycCompletionCard';
 import {KycStepperBar} from '../components/KycStepperBar';
 import {KycNoteBox} from '../components/KycNoteBox';
 import {Loader} from '../components/Loader';
@@ -2653,6 +2654,11 @@ export function HomePage(props: Props) {
     const label = toStrOrNull(ctx?.page?.data?.label)?.toLowerCase() ?? null;
     const isBankScreen = position === 'bank' || position === 'bank_details' || label === 'bank';
     const isIfscField = isBankScreen && (name === 'ifsc' || name.toLowerCase().includes('ifsc'));
+    const isBankAccountNumberInput =
+      isBankScreen &&
+      (lowerName === 'account_number' ||
+        lowerName.replace(/[\s_-]+/g, '') === 'reenteraccountnumber' ||
+        (toStrOrNull(field.validateWith) ?? '').trim().toLowerCase() === 'account_number');
 
     const editableFields = formNotifier.editableFieldsList;
     const disableFromConditionalFlow = editableFields.some(e => isMap(e) && e.name === name);
@@ -2715,6 +2721,7 @@ export function HomePage(props: Props) {
           name={name}
           displayName={field.displayName ?? name}
           type={type}
+          secureNumeric={isBankAccountNumberInput}
           fileType={field.fileType as any[] | null | undefined}
           size={field.size}
           mandatory={field.mandatory === true}
@@ -2895,29 +2902,6 @@ export function HomePage(props: Props) {
                 <Text style={{fontSize: 14, fontWeight: '500', color: h.googleSignInLoading ? 'rgba(29,27,32,0.38)' : KycTheme.primary}}>
                   {h.googleSignInLoading ? 'Signing in...' : 'Sign in with Google'}
                 </Text>
-              </View>
-            </OutlinedButton>
-          </>
-        ) : null}
-        {isIfscField ? (
-          <>
-            <View style={{height: 12}} />
-            <OutlinedButton
-              fullWidth
-              paddingVertical={12}
-              paddingHorizontal={16}
-              onPress={() => {
-                const ifscValue = toStr(formNotifier.formData[name] ?? '');
-                if (ifscValue.length === 11) {
-                  void fetchBankDetailsByIfsc(ifscValue);
-                } else {
-                  Fluttertoast.showToast({msg: 'Please enter valid 11-digit IFSC code', gravity: 'TOP'});
-                }
-              }}>
-              <View style={{flexDirection: 'row', alignItems: 'center', justifyContent: 'center'}}>
-                <MaterialIcon name="search" size={20} color={KycTheme.primary} />
-                <View style={{width: 8}} />
-                <Text style={{fontSize: 14, fontWeight: '500', color: KycTheme.primary}}>Fetch Bank Details</Text>
               </View>
             </OutlinedButton>
           </>
@@ -5819,11 +5803,11 @@ export function HomePage(props: Props) {
   /** Clear local session + reload unauth workflow (works on login screen too). */
   async function clearSessionAndRestart(opts: {callLogoutApi?: boolean} = {}): Promise<void> {
     const callLogoutApi = opts.callLogoutApi !== false;
-    const token = await StorageService.getAccessToken();
     setState(() => {
       h.logoutLoading = true;
     });
     try {
+      const token = callLogoutApi ? await StorageService.getAccessToken() : null;
       if (callLogoutApi && token != null) {
         try {
           await ApiClient.post('/api/user/logout', {headers: {Authorization: `Bearer ${token}`}});
@@ -6990,7 +6974,7 @@ export function HomePage(props: Props) {
     submitButton: AnyMap | null | undefined,
     s: AppStore,
     isAuth: boolean,
-  ): {content: React.ReactElement; stickyFooter: React.ReactNode} {
+  ): {content: React.ReactElement; stickyFooter: React.ReactNode; useCompletionLayout?: boolean} {
     // Check if this is segments screen / mobile screen
     const withAuth = isMap(s.fieldsWithAuth) ? s.fieldsWithAuth : null;
     const ctx: AnyMap | null = contextForUi(s) ?? (isMap(withAuth?.context) ? withAuth!.context : null);
@@ -7437,8 +7421,37 @@ export function HomePage(props: Props) {
       isSendOtpDisabled(position, pageLabel) ||
       nomineeBlocksSubmit;
 
+    const isFnoActivationStep = isAuth && position === 'activate_fno';
+    const fnoField = isFnoActivationStep
+      ? visibleFieldsForDisplay.find(f => {
+          const name = (toStrOrNull(f.name) ?? '').trim();
+          const label = (toStrOrNull(f.displayName) ?? '').trim();
+          const type = (toStrOrNull(f.type) ?? '').trim().toLowerCase();
+          return (
+            name.length > 0 &&
+            /^(radio_?button|radio|select)$/.test(type) &&
+            (/^activate_fno(?:_?\d+)?$/i.test(name) || /^activate\s+f\s*&\s*o$/i.test(label))
+          );
+        })
+      : undefined;
+    const fnoOptions = Array.isArray(fnoField?.values) ? fnoField.values : [];
+    const fnoChoices = new Map<boolean, string>();
+    for (const option of fnoOptions) {
+      const label = toStr(isMap(option) ? option.label ?? option.value ?? '' : option);
+      const value = toStr(isMap(option) ? option.value ?? option.label ?? '' : option);
+      const choice = [label, value].find(text => /^(yes|no|y|n)$/i.test(text.trim()));
+      if (choice != null) fnoChoices.set(/^y/i.test(choice.trim()), value);
+    }
+    const useCompletionLayout =
+      fnoField != null &&
+      fnoOptions.length === 2 &&
+      fnoChoices.size === 2 &&
+      !formNotifier.editableFieldsList.some(e => isMap(e) && e.name === fnoField.name);
+
     const rowsArgs = {
-      visibleFieldsForDisplay,
+      visibleFieldsForDisplay: useCompletionLayout
+        ? visibleFieldsForDisplay.filter(field => field !== fnoField)
+        : visibleFieldsForDisplay,
       otpField,
       otpFieldName,
       hasAadharImage,
@@ -7454,6 +7467,66 @@ export function HomePage(props: Props) {
       : isNomineeStep
         ? buildNomineeKycFormLayout(rowsArgs)
         : buildSequencedFormRowsWithStandingExpansion(rowsArgs);
+
+    if (useCompletionLayout) {
+      const proceedWithFno = () => {
+        const value = fnoChoices.get(true);
+        if (value == null || h.submitLoading || h.logoutLoading) return;
+        formNotifier.handleChange(fnoField.name, value, {
+          type: toStrOrNull(fnoField.type) ?? 'select',
+          validationType: toStrOrNull(fnoField.validation),
+          validateWith: toStrOrNull(fnoField.validateWith),
+        });
+        rerender();
+        submitPrimaryAction({isAuth, position, pageLabel});
+      };
+
+      return {
+        useCompletionLayout,
+        stickyFooter: null,
+        content: (
+          <KycCompletionCard>
+            <Text
+              style={{
+                marginTop: KycTheme.spacingLg,
+                fontSize: KycTheme.fontSizeBody,
+                fontWeight: '600',
+                color: KycTheme.textPrimary,
+                textAlign: 'center',
+              }}>
+              Do you want to activate F&O?
+            </Text>
+            {formRows.length > 0 ? (
+              <View style={{alignSelf: 'stretch', marginTop: KycTheme.spacingLg}}>{formRows}</View>
+            ) : null}
+            <View style={{alignSelf: 'stretch', marginTop: KycTheme.spacing3xl, gap: KycTheme.spacingSm}}>
+              <ElevatedButton
+                fullWidth
+                label="Proceed F&O"
+                backgroundColor={KycTheme.black}
+                loading={h.submitLoading}
+                onPress={submitCtaDisabled || h.logoutLoading ? null : proceedWithFno}
+              />
+              <OutlinedButton
+                fullWidth
+                minHeight={KycTheme.button.minHeight}
+                foregroundColor={KycTheme.black}
+                borderColor={KycTheme.black}
+                label="Back Home"
+                onPress={
+                  submitCtaDisabled || h.logoutLoading
+                    ? null
+                    : () => {
+                        if (h.submitLoading || h.logoutLoading) return;
+                        void clearSessionAndRestart({callLogoutApi: false});
+                      }
+                }
+              />
+            </View>
+          </KycCompletionCard>
+        ),
+      };
+    }
 
     const formBody = (
       <View
@@ -9475,14 +9548,15 @@ export function HomePage(props: Props) {
           const form = buildForm(fieldList, activeFields, submitButton, s, isAuthenticated);
           return (
             <KycLayout
-              title={pageTitle}
-              subtitle={pageSubtitle}
+              title={form.useCompletionLayout ? null : pageTitle}
+              subtitle={form.useCompletionLayout ? null : pageSubtitle}
               stepperSteps={null}
               stepperIndex={null}
               skipScaffold
               contentKey={contentFadeKey}
-              leading={backButton}
-              trailing={isAuthenticated ? buildAuthenticatedHeaderActions(s) : undefined}
+              leading={form.useCompletionLayout ? undefined : backButton}
+              trailing={isAuthenticated && !form.useCompletionLayout ? buildAuthenticatedHeaderActions(s) : undefined}
+              showFooter={!form.useCompletionLayout}
               showDocumentsSection={showDocumentsSection}
               stickyFooter={form.stickyFooter}>
               {form.content}

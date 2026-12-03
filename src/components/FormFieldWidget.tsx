@@ -127,6 +127,7 @@ export interface FormFieldWidgetProps {
   urlCompany?: string | null;
   workflowKey?: string | null;
   disable?: boolean;
+  secureNumeric?: boolean;
   /** When [validation] is `googleSignIn`, invoked instead of the empty stub. */
   onGoogleSignIn?: (() => Promise<void>) | null;
   googleSignInLoading?: boolean;
@@ -424,6 +425,7 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
     urlCompany,
     workflowKey,
     disable = false,
+    secureNumeric = false,
     onGoogleSignIn,
     googleSignInLoading = false,
     apiFieldMeta,
@@ -1425,19 +1427,24 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
           focused={focused}
           prefix={iconName ? <PrefixIcon name={iconName} /> : null}
           suffix={
-            <Pressable
-              onPress={() => setShowPassword(v => !v)}
-              style={{width: 48, height: 48, alignItems: 'center', justifyContent: 'center'}}>
-              <MaterialIcon name={showPassword ? 'visibility_off' : 'visibility'} color={MaterialColors.black54} />
-            </Pressable>
+            secureNumeric ? null : (
+              <Pressable
+                onPress={() => setShowPassword(v => !v)}
+                style={{width: 48, height: 48, alignItems: 'center', justifyContent: 'center'}}>
+                <MaterialIcon name={showPassword ? 'visibility_off' : 'visibility'} color={MaterialColors.black54} />
+              </Pressable>
+            )
           }>
           <TextInput
             ref={inputRef}
             value={text}
-            secureTextEntry={!showPassword}
+            secureTextEntry={secureNumeric || !showPassword}
+            keyboardType={secureNumeric ? 'number-pad' : undefined}
+            editable={secureNumeric ? !disable : undefined}
             onChangeText={v => {
-              setText(v);
-              onChange(name, v);
+              const next = secureNumeric ? v.replace(/\D/g, '') : v;
+              setText(next);
+              onChange(name, next);
             }}
             onFocus={onInputFocus}
             onBlur={onInputBlur}
@@ -1445,7 +1452,10 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
             placeholderTextColor={KycTheme.textSecondary}
             autoCapitalize="none"
             autoCorrect={false}
-            style={[textColorStyle, {flex: 1, paddingVertical: 14, paddingLeft: iconName ? 0 : 16, paddingRight: 0}]}
+            style={[
+              textColorStyle,
+              {flex: 1, paddingVertical: 14, paddingLeft: iconName ? 0 : 16, paddingRight: secureNumeric ? 16 : 0},
+            ]}
           />
         </InputShell>
       </View>
@@ -2297,7 +2307,9 @@ export function FormFieldWidget(props: FormFieldWidgetProps) {
 
   // Trading experience always uses Groww 2-col square chip grid (any API type).
   let field: React.ReactNode;
-  if (isTradingExperienceField) {
+  if (secureNumeric) {
+    field = buildPassword();
+  } else if (isTradingExperienceField) {
     field = buildTradingExperienceGrid();
   } else {
     switch (typeLc) {

@@ -1,7 +1,7 @@
 import React, {useEffect, useRef} from 'react';
-import {StatusBar, Text, View} from 'react-native';
+import {StatusBar, View} from 'react-native';
 import {KycLayout} from '../components/KycLayout';
-import {MaterialIcon} from '../components/MaterialIcon';
+import {KycCompletionCard} from '../components/KycCompletionCard';
 import {ElevatedButton} from '../components/MaterialButtons';
 import {KycAPI} from '../api/kycApi';
 import {EnvConfig} from '../config/env';
@@ -90,103 +90,16 @@ export function KycCompletedPage({company: widgetCompany, workflowName: widgetWo
     <View style={{flex: 1, backgroundColor: KycTheme.white}}>
       <StatusBar barStyle="dark-content" />
       <KycLayout showFooter={false}>
-        <View
-          style={{
-            flexGrow: 1,
-            justifyContent: 'center',
-            paddingVertical: KycTheme.spacingSection,
-          }}>
-          <View
-            style={{
-              alignItems: 'center',
-              backgroundColor: KycTheme.white,
-              borderRadius: KycTheme.radiusLg,
-              paddingHorizontal: KycTheme.spacingXl,
-              paddingVertical: KycTheme.spacing3xl,
-              ...KycTheme.cardShadow,
-            }}>
-            <View style={{width: 112, height: 112, alignItems: 'center', justifyContent: 'center'}}>
-              <View
-                style={{
-                  position: 'absolute',
-                  width: 112,
-                  height: 112,
-                  borderRadius: 56,
-                  backgroundColor: 'rgba(34,197,94,0.10)',
-                }}
-              />
-              <View
-                style={{
-                  position: 'absolute',
-                  width: 92,
-                  height: 92,
-                  borderRadius: 46,
-                  backgroundColor: 'rgba(34,197,94,0.18)',
-                }}
-              />
-              <View
-                style={{
-                  width: 72,
-                  height: 72,
-                  borderRadius: 36,
-                  backgroundColor: KycTheme.success,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}>
-                <MaterialIcon name="check" size={40} color="#FFFFFF" />
-              </View>
-            </View>
+        <KycCompletionCard>
+          <View style={{height: KycTheme.spacing3xl}} />
 
-            <View style={{height: KycTheme.spacingXl}} />
-
-            <Text
-              style={{
-                fontSize: KycTheme.fontSizeHero,
-                fontWeight: '700',
-                color: KycTheme.textPrimary,
-                letterSpacing: -0.4,
-                textAlign: 'center',
-              }}>
-              Thank You!
-            </Text>
-
-            <View style={{height: KycTheme.spacingSm}} />
-
-            <Text
-              style={{
-                fontSize: KycTheme.fontSizeBodyLg,
-                fontWeight: '600',
-                color: KycTheme.textPrimary,
-                textAlign: 'center',
-                lineHeight: 22,
-              }}>
-              Your account details have been submitted successfully.
-            </Text>
-
-            <View style={{height: KycTheme.spacingLg}} />
-
-            <Text
-              style={{
-                fontSize: KycTheme.fontSizeBody,
-                fontWeight: '400',
-                color: KycTheme.textSecondary,
-                textAlign: 'center',
-                lineHeight: 22,
-              }}>
-              Kindly log in to your account and complete the account opening and OTP verification
-              process. Your login credentials have been sent to your registered email address.
-            </Text>
-
-            <View style={{height: KycTheme.spacing3xl}} />
-
-            <ElevatedButton
-              label="Back To Home Page"
-              fullWidth
-              backgroundColor={KycTheme.black}
-              onPress={() => void backToHome()}
-            />
-          </View>
-        </View>
+          <ElevatedButton
+            label="Back To Home Page"
+            fullWidth
+            backgroundColor={KycTheme.black}
+            onPress={() => void backToHome()}
+          />
+        </KycCompletionCard>
       </KycLayout>
     </View>
   );
