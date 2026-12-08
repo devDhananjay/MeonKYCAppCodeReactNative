@@ -17,9 +17,9 @@ export const EnvConfig = {
    * auto-filled on the PAN verification step.
    */
   panApiExportUrl: 'https://panapi.meon.co.in/api/pan/export-data',
-  panApiCompany: 'Mukul Pratap Singh',
-  panApiSecretToken: 'NETETbFVoz8HvGKVE9UrTZvjljPy52Bw',
-  panApiSource: 'MeonKYCApp',
+  panApiCompany: 'hkkr',
+  panApiSecretToken: '28JZSLPwHdZaK5YazNgATcFZJ6qsZxb9',
+  panApiSource: 'kyc',
 
   get baseUrl(): string {
     return EnvConfig.apiUrl;
