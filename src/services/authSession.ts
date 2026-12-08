@@ -80,9 +80,6 @@ export async function persistAuthTokensFromBody(body: unknown): Promise<AuthToke
     debugPrint(
       `[AuthSession] persisted access=${pair.accessToken != null} refresh=${pair.refreshToken != null}`,
     );
-    if (pair.accessToken != null && pair.accessToken.length > 0) {
-      debugPrint(`[AuthSession] access_token FULL: ${pair.accessToken}`);
-    }
     if (pair.accessToken != null && pair.refreshToken == null) {
       debugPrint(
         '[AuthSession] WARNING: access_token without refresh_token — expiry may require re-login until refresh is issued',

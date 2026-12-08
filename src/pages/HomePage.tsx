@@ -2202,16 +2202,16 @@ export function HomePage(props: Props) {
    * Stale JWT on the login screen used to flip `isAuth=true` and route Continue to
    * `handleCommonSubmit` (no get-user → no SMS). Force the Send-OTP path instead.
    */
-  function submitPrimaryAction(opts: {
+  async function submitPrimaryAction(opts: {
     isAuth: boolean;
     position: string | null | undefined;
     pageLabel: string | null | undefined;
     skipValidation?: boolean;
-  }): void {
+  }): Promise<void> {
     const skipValidation = opts.skipValidation ?? false;
     const forceGetUser = isMobileLoginSendOtpStep(opts.position, opts.pageLabel);
     if (opts.isAuth && !forceGetUser) {
-      void handleCommonSubmit(skipValidation);
+      await handleCommonSubmit(skipValidation);
       return;
     }
     if (forceGetUser && opts.isAuth) {
@@ -2219,7 +2219,7 @@ export function HomePage(props: Props) {
         '[HomePage] Mobile Send OTP — forcing get-user path (ignoring stale isAuth token)',
       );
     }
-    void handleSubmit(skipValidation);
+    await handleSubmit(skipValidation);
   }
 
   function isEmailCaptureStep(position: string | null | undefined, pageLabel: string | null | undefined): boolean {
@@ -2437,9 +2437,9 @@ export function HomePage(props: Props) {
     isEmailStep?: boolean;
     submitButton: AnyMap | null | undefined;
   }): string {
-    // Figma: mobile → Continue; email entry → Send OTP; else API/Continue
+    // Login steps use Continue; the backend handles email OTP after the email submit.
     if (opts.isMobileStep) return 'Continue';
-    if (opts.isEmailStep) return 'Send OTP';
+    if (opts.isEmailStep) return 'Continue';
     let s = toStr(opts.submitButton?.buttonName ?? 'Continue').trim();
     if (s.length === 0) s = 'Continue';
     for (;;) {
@@ -3425,6 +3425,28 @@ export function HomePage(props: Props) {
               });
             } else {
               return;
+            }
+          } else if (otpSetSignal && loginKind != null && token != null && token.length > 0) {
+            const freshContext =
+              isMap(s.fieldsWithAuth) && isMap(s.fieldsWithAuth.context) ? s.fieldsWithAuth.context : null;
+            const freshPosition = toStrOrNull(freshContext?.position)?.toLowerCase() ?? '';
+            const freshLabel = toStrOrNull(freshContext?.page?.data?.label)?.toLowerCase() ?? '';
+            const stillOnLoginStep =
+              loginKind === 'mobile'
+                ? freshPosition === 'mobile' || freshLabel === 'mobile'
+                : isEmailCaptureStep(freshPosition, freshLabel);
+            if (stillOnLoginStep) {
+              // OTP was accepted by get-user, but some workflows return the same login
+              // page from get-context. Move the UI to OTP entry so the user can proceed.
+              debugPrint(`[HomePage] get-context still on ${loginKind} after OTP set — synthesizing ${loginKind}_otp step`);
+              s.applyAuthContextPayload(synthesizeLoginOtpContext(loginKind));
+              Fluttertoast.showToast({
+                msg:
+                  loginKind === 'mobile' && digitsBeforeReset.length === 10
+                    ? `OTP sent to +91 ${digitsBeforeReset.slice(0, 5)} ${digitsBeforeReset.slice(5)}`
+                    : 'OTP sent',
+                gravity: 'TOP',
+              });
             }
           }
         }
@@ -7430,6 +7452,7 @@ export function HomePage(props: Props) {
       h.panExportLoading;
     const submitCtaDisabled =
       h.submitLoading ||
+      h.googleSignInLoading ||
       h.ssoInProgress ||
       panStepFetching ||
       fatcaBlocksSubmit ||
@@ -8269,7 +8292,9 @@ export function HomePage(props: Props) {
   }
 
   async function handleGoogleSignIn(): Promise<void> {
-    if (h.googleSignInLoading) return;
+    if (h.googleSignInLoading || h.submitLoading) return;
+    // Set the guard synchronously so rapid taps cannot start parallel sign-in flows.
+    h.googleSignInLoading = true;
     setState(() => {
       h.googleSignInLoading = true;
     });
@@ -8371,7 +8396,7 @@ export function HomePage(props: Props) {
 
       h.persistedEmailForOtp = email;
       // Backend continue expects these keys with Google email flow.
-      h.googleSignInSubmitPending = true;
+      h.googleSignInSubmitPending = h.isAuthenticated;
       formNotifier.formData.isgooglesignin = 'yes';
       formNotifier.formData.googlesigninmail = email;
       applyGoogleCustomerNameToForm(customerName);
@@ -8379,20 +8404,20 @@ export function HomePage(props: Props) {
       if (customerName.length === 0) {
         debugPrint('[GoogleSignIn] WARNING: customer_name1 still empty after all name sources');
       }
-      if (mounted()) {
-        setState(() => {
-          h.googleSignInLoading = false;
-        });
-      }
       Fluttertoast.showToast({
         msg: 'Google sign-in successful',
         gravity: 'TOP',
       });
-      // Web/app UX: Google success → autofill email → continue API with Google keys + customer_name1.
+      // Match Continue: Google success → autofill email → submit the active email step.
       debugPrint(
         `[GoogleSignIn] autofilled ${email} customer_name1=${customerName || '(empty)'} persisted=${h.persistedGoogleCustomerName} — continue`,
       );
-      await handleCommonSubmit(false);
+      const emailStep = submitValidationStep(store);
+      await submitPrimaryAction({
+        isAuth: h.isAuthenticated,
+        position: emailStep.position,
+        pageLabel: emailStep.pageLabel,
+      });
       return;
     } catch (e: any) {
       const code: string | undefined = typeof e?.code === 'string' ? e.code : undefined;
@@ -9473,17 +9498,36 @@ export function HomePage(props: Props) {
     const rawPageLabel = toStrOrNull(pageData?.label);
     const pageName = toStrOrNull(page?.name);
     const rawPosition = toStrOrNull(ctx?.position);
+    const firstCredentialField = fieldList.find(field => {
+      if (!isMap(field) || isOtpFormField(field)) return false;
+      const fieldText = [field.name, field.label, field.displayName, field.placeholder]
+        .map(value => toStrOrNull(value)?.toLowerCase() ?? '')
+        .join(' ');
+      return fieldText.includes('email') || fieldText.includes('mobile') || fieldText.includes('phone');
+    });
+    const firstCredentialText = isMap(firstCredentialField)
+      ? [firstCredentialField.name, firstCredentialField.label, firstCredentialField.displayName, firstCredentialField.placeholder]
+          .map(value => toStrOrNull(value)?.toLowerCase() ?? '')
+          .join(' ')
+      : '';
+    const inferredCredentialStep = firstCredentialText.includes('email')
+      ? 'email'
+      : firstCredentialText.includes('mobile') || firstCredentialText.includes('phone')
+        ? 'mobile'
+        : null;
 
     let pageTitle: string | null = null;
     let pageSubtitle: string | null = null;
 
     if (ctx == null) {
-      // Hero title on login / first screen. Journey JWT alone must not hide titles.
+      // Infer the first login step from its actual fields: some workflows begin
+      // with email, others with mobile. Do not label every context-free form mobile.
       const onLoginForm = !isMidAuthenticatedJourney(s);
       if (onLoginForm) {
-        const figma = figmaTitleForStep('mobile', 'mobile');
-        pageTitle = figma?.title ?? 'Verify Your Mobile Number';
-        pageSubtitle = figma?.subtitle ?? 'Enter your mobile number';
+        const initialStep = inferredCredentialStep ?? 'mobile';
+        const figma = figmaTitleForStep(initialStep, initialStep);
+        pageTitle = figma?.title ?? (initialStep === 'email' ? 'Verify Your Email Address' : 'Verify Your Mobile Number');
+        pageSubtitle = figma?.subtitle ?? (initialStep === 'email' ? 'Enter your email address' : 'Enter your mobile number');
       } else {
         pageTitle = h.cachedPageTitle;
       }
@@ -9497,7 +9541,14 @@ export function HomePage(props: Props) {
         pageTitle = 'Change Email Address';
         pageSubtitle = 'Enter your email address';
       } else {
-        const figma = figmaTitleForStep(rawPosition, rawPageLabel);
+        const rawStep = (rawPosition ?? '').toLowerCase().trim();
+        const rawLabel = (rawPageLabel ?? '').toLowerCase().trim();
+        const isCredentialStep =
+          rawStep === 'mobile' || rawStep === 'email' || rawStep === 'emailid' || rawStep === 'email_id' ||
+          rawLabel === 'mobile' || rawLabel === 'email';
+        const figma = isCredentialStep && inferredCredentialStep != null
+          ? figmaTitleForStep(inferredCredentialStep, inferredCredentialStep)
+          : figmaTitleForStep(rawPosition, rawPageLabel);
         if (figma != null) {
           pageTitle = figma.title;
           pageSubtitle = figma.subtitle ?? null;

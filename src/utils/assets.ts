@@ -1,8 +1,8 @@
 export const AppAssets = {
-  /** Infinn wordmark supplied for the HKKR onboarding experience */
-  brandLogo: require('../../assets/images/infinn_logo_from_svg.png'),
+  /** Zo Invest logo supplied for the Truewealth onboarding experience */
+  brandLogo: require('../../assets/images/zo_invest_logo.png'),
   /** @deprecated alias — same as brandLogo */
-  stoxboxLogo: require('../../assets/images/infinn_logo_from_svg.png'),
+  stoxboxLogo: require('../../assets/images/zo_invest_logo.png'),
   /** Full Google "Sign in with Google" mark from Figma */
   googleSignInMark: require('../../assets/images/google-signin-mark.png'),
   // Stepper connector icon (between steps)

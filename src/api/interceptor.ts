@@ -75,7 +75,6 @@ async function refreshToken(): Promise<RefreshResult> {
       refreshToken: pair.refreshToken,
     });
     debugPrint('[ApiInterceptor] New access token stored successfully');
-    debugPrint(`[ApiInterceptor] access_token FULL: ${pair.accessToken}`);
     return 'ok';
   }
   debugPrint('[ApiInterceptor] Refresh response missing access_token/token');

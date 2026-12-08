@@ -99,9 +99,6 @@ class BaseAPIClass {
     const token = await StorageService.getAccessToken();
     const hasToken = token != null && token.length > 0;
     debugPrint(`[API] Token present: ${hasToken} length=${token?.length ?? 0}`);
-    if (hasToken) {
-      debugPrint(`[API] access_token FULL: ${token}`);
-    }
     const h: Record<string, string> = {...(headers ?? {}), 'Content-Type': 'application/json'};
     applyBearerAndCsrf(h, token);
     debugPrint(`[API GET] Request headers: ${JSON.stringify(Object.keys(h))}`);
@@ -140,9 +137,6 @@ class BaseAPIClass {
     const token = await StorageService.getAccessToken();
     const hasToken = token != null && token.length > 0;
     debugPrint(`[API] Token present: ${hasToken} length=${token?.length ?? 0}`);
-    if (hasToken) {
-      debugPrint(`[API] access_token FULL: ${token}`);
-    }
     const h: Record<string, string> = {...(headers ?? {})};
     if (!('Content-Type' in h)) {
       h['Content-Type'] = 'application/json';

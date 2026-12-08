@@ -1,15 +1,15 @@
 import React from 'react';
-import {Image, View} from 'react-native';
+import {View} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {KycTheme} from '../theme/kycTheme';
-import {AppAssets} from '../utils/assets';
+import {ZoInvestLogo} from './ZoInvestLogo';
 
 interface KycBrandHeaderProps {
   trailing?: React.ReactNode;
 }
 
 /**
- * Brand header: white bar + Infinn logo left.
+ * Brand header: white bar + Zo Invest logo left.
  */
 export function KycBrandHeader({trailing}: KycBrandHeaderProps) {
   const insets = useSafeAreaInsets();
@@ -24,19 +24,14 @@ export function KycBrandHeader({trailing}: KycBrandHeaderProps) {
       }}>
       <View
         style={{
-          height: 72,
+          height: 86,
           paddingHorizontal: KycTheme.spacing2xl,
           paddingBottom: 10,
           flexDirection: 'row',
           alignItems: 'center',
           justifyContent: 'flex-start',
         }}>
-        <Image
-          source={AppAssets.brandLogo}
-          style={{height: 52, width: 154}}
-          resizeMode="contain"
-          accessibilityLabel={KycTheme.brandName}
-        />
+        <ZoInvestLogo width={108} height={72} />
         {trailing != null ? (
           <View
             style={{

@@ -12,6 +12,7 @@ import Svg, {Path, Rect} from 'react-native-svg';
 import {KycTheme} from '../../theme/kycTheme';
 import {OnboardingLayout as L} from '../../theme/onboardingLayout';
 import {AppAssets} from '../../utils/assets';
+import {ZoInvestLogo} from '../ZoInvestLogo';
 import {ElevatedButton} from '../MaterialButtons';
 import {TermsConditionsPopover} from '../TermsConditionsPopover';
 
@@ -32,16 +33,9 @@ function AcceptedCheck({size = L.terms.checkbox}: {size?: number}) {
   );
 }
 
-/** Infinn logo badge */
+/** Zo Invest logo */
 export function OnboardingLogo() {
-  return (
-    <Image
-      source={AppAssets.brandLogo}
-      style={{height: L.logo.height, width: L.logo.width}}
-      resizeMode="contain"
-      accessibilityLabel="Infinn"
-    />
-  );
+  return <ZoInvestLogo width={L.logo.width} height={L.logo.height} />;
 }
 
 /** Two-line title: "Verify Your" + bold second line */

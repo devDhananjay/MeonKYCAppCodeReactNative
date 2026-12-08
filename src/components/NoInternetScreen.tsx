@@ -1,8 +1,8 @@
 import React from 'react';
-import {ActivityIndicator, Image, Pressable, Text, View} from 'react-native';
+import {ActivityIndicator, Pressable, Text, View} from 'react-native';
 import {SafeAreaView} from 'react-native-safe-area-context';
 import {KycTheme, MaterialColors, withOpacity} from '../theme/kycTheme';
-import {AppAssets} from '../utils/assets';
+import {ZoInvestLogo} from './ZoInvestLogo';
 
 interface NoInternetScreenProps {
   onRetry: () => void;
@@ -17,11 +17,7 @@ export function NoInternetScreen({onRetry, isRetrying = false}: NoInternetScreen
         <View style={{flex: 1, paddingHorizontal: 24}}>
           <View style={{height: 48}} />
           <View style={{alignItems: 'center'}}>
-            <Image
-              source={AppAssets.brandLogo}
-              style={{height: 72, width: 220, borderRadius: 8}}
-              resizeMode="contain"
-            />
+            <ZoInvestLogo width={150} height={99} />
           </View>
           <View style={{flex: 1}} />
           <View

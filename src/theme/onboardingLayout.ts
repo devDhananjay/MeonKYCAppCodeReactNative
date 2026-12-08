@@ -1,5 +1,5 @@
 /**
- * Pixel layout tokens from Infinn Vendor onboarding Figma
+ * Pixel layout tokens for Zo Invest onboarding
  * https://www.figma.com/design/IQEIQCd2Z43P9WqUu260i0/User-Onbording----Vendor?node-id=1542-2871&p=f
  * Frame: 390×844 — do not "improve"; match reference.
  */
@@ -9,7 +9,7 @@ export const OnboardingLayout = {
 
   padH: 24,
 
-  logo: {top: 78, height: 52, width: 154},
+  logo: {top: 78, height: 74, width: 112},
 
   /** Welcome header block height in Figma */
   headerH: 180,
@@ -25,7 +25,7 @@ export const OnboardingLayout = {
     line2Size: 22,
     line2LineHeight: 28,
     line2Tracking: -0.4,
-    gapAfterLogo: 52,
+    gapAfterLogo: 30,
     introPadBottom: 24,
   },
 
@@ -114,13 +114,13 @@ export const OnboardingLayout = {
   },
 
   colors: {
-    primary: '#1074E0',
-    primaryBtn: '#1074E0',
-    footerBg: '#0050C8',
-    arrowAccent: '#B8D9FF',
+    primary: '#0B3763',
+    primaryBtn: '#0B3763',
+    footerBg: '#06284B',
+    arrowAccent: '#45C58A',
     text: '#102A43',
     textSecondary: '#5B6B7C',
-    change: '#1074E0',
+    change: '#0B3763',
     card: '#F4F4F4',
     border: '#E5E7EB',
     white: '#FFFFFF',

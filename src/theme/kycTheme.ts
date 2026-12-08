@@ -2,23 +2,24 @@ import {ViewStyle} from 'react-native';
 import {AppFonts} from './fonts';
 
 /**
- * Design tokens — Infinn onboarding
- * Figma: User Onbording - Vendor. Primary blue #1074E0, logo blue #0050C8.
+ * Design tokens — Zo Invest onboarding
+ * Brand palette: deep navy with a fresh green investment accent.
  * Typography: Poppins.
  */
 export const KycTheme = {
-  primary: '#1074E0',
-  primaryDark: '#0050C8',
-  primaryLight: '#2C84E4',
+  primary: '#0B3763',
+  primaryDark: '#06284B',
+  primaryLight: '#174B78',
+  accent: '#45C58A',
 
   fontRegular: AppFonts.regular,
   fontMedium: AppFonts.medium,
   fontBold: AppFonts.bold,
   fontExtraBold: AppFonts.extraBold,
 
-  headerDarkPurple: '#1074E0',
-  buttonEnabledPurple: '#1074E0',
-  buttonDisabledPurple: '#A8C4E8',
+  headerDarkPurple: '#0B3763',
+  buttonEnabledPurple: '#0B3763',
+  buttonDisabledPurple: '#A9C5B8',
 
   background: '#FFFFFF',
   surface: '#FFFFFF',
@@ -26,25 +27,25 @@ export const KycTheme = {
   textPrimary: '#102A43',
   textSecondary: '#5B6B7C',
   border: '#E5E7EB',
-  linkBlue: '#1074E0',
+  linkBlue: '#0B3763',
   success: '#22C55E',
   white: '#FFFFFF',
   black: '#000000',
   red: '#F44336',
   transparent: 'transparent',
 
-  brandName: 'Infinn',
-  brandAccent: '#B8D9FF',
+  brandName: 'ZO INVEST',
+  brandAccent: '#45C58A',
   supportPhone: '+91 86557 02390',
   supportPhoneTel: '+918655702390',
   supportEmail: 'support@infinn.in',
-  copyright: '© 2026 Infinn',
+  copyright: '© 2026 ZO INVEST',
 
-  /** Design frame — Infinn Vendor onboarding */
+  /** Design frame — Zo Invest onboarding */
   frameWidth: 390,
   frameHeight: 844,
 
-  /** Spacing scale for the light Infinn theme */
+  /** Spacing scale for the light onboarding theme */
   spacingXs: 6,
   spacingSm: 10,
   spacingMd: 14,
@@ -91,7 +92,7 @@ export const KycTheme = {
   input: {
     borderRadius: 12,
     borderColor: '#E5E7EB',
-    focusedBorderColor: '#1074E0',
+    focusedBorderColor: '#0B3763',
     focusedBorderWidth: 1.5,
     errorBorderColor: '#F44336',
     paddingHorizontal: 16,
@@ -103,7 +104,7 @@ export const KycTheme = {
   },
 
   button: {
-    backgroundColor: '#1074E0',
+    backgroundColor: '#0B3763',
     color: '#FFFFFF',
     paddingVertical: 16,
     paddingHorizontal: 20,

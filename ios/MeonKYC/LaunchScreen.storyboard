@@ -17,10 +17,10 @@
                         <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
                         <subviews>
                             <imageView userInteractionEnabled="NO" contentMode="scaleAspectFit" image="LaunchLogo" translatesAutoresizingMaskIntoConstraints="NO" id="logo-image">
-                                <rect key="frame" x="103.5" y="312.5" width="168" height="42"/>
+                                <rect key="frame" x="124.5" y="292.0" width="126" height="83"/>
                                 <constraints>
-                                    <constraint firstAttribute="width" constant="168" id="logo-width"/>
-                                    <constraint firstAttribute="height" constant="42" id="logo-height"/>
+                                    <constraint firstAttribute="width" constant="126" id="logo-width"/>
+                                    <constraint firstAttribute="height" constant="83" id="logo-height"/>
                                 </constraints>
                             </imageView>
                         </subviews>
@@ -38,6 +38,6 @@
         </scene>
     </scenes>
     <resources>
-        <image name="LaunchLogo" width="312" height="104"/>
+        <image name="LaunchLogo" width="609" height="403"/>
     </resources>
 </document>
