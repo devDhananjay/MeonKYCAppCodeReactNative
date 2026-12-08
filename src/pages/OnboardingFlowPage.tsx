@@ -33,7 +33,7 @@ function formatInMobile(digits: string): string {
 }
 
 /**
- * Step-wise 1FCTrade onboarding (Figma 1FC Concierge):
+ * Step-wise Infinn vendor onboarding flow:
  * mobile → mobile OTP → email → email OTP
  */
 export function OnboardingFlowPage(_props: {previewAll?: boolean} = {}) {

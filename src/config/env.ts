@@ -3,13 +3,13 @@
  * Port of lib/config/env_config.dart
  */
 export const EnvConfig = {
-  // Must match web KYC host (browser: https://live.meon.co.in/onefc/inapp_kyc)
-  apiUrlLocal: 'https://live.meon.co.in',
-  apiUrl: 'https://live.meon.co.in',
+  // Must match web KYC host (browser: https://kyc.infinn.in/hkkr/inapp_kyc)
+  apiUrlLocal: 'https://kyc.infinn.in',
+  apiUrl: 'https://kyc.infinn.in',
   ssoSecretKey: '',
 
   /** Default company and workflow (static for now) */
-  companyName: 'onefc',
+  companyName: 'hkkr',
   workflowName: 'inapp_kyc',
 
   /**

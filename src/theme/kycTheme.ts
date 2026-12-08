@@ -2,49 +2,49 @@ import {ViewStyle} from 'react-native';
 import {AppFonts} from './fonts';
 
 /**
- * Design tokens — 1FC Concierge / STOCKART
- * Primary teal #155653, soft grey inputs, lime CTA arrow #D6DF91.
+ * Design tokens — Infinn onboarding
+ * Figma: User Onbording - Vendor. Primary blue #1074E0, logo blue #0050C8.
  * Typography: Poppins.
  */
 export const KycTheme = {
-  primary: '#155653',
-  primaryDark: '#093C3D',
-  primaryLight: '#1A6B67',
+  primary: '#1074E0',
+  primaryDark: '#0050C8',
+  primaryLight: '#2C84E4',
 
   fontRegular: AppFonts.regular,
   fontMedium: AppFonts.medium,
   fontBold: AppFonts.bold,
   fontExtraBold: AppFonts.extraBold,
 
-  headerDarkPurple: '#155653',
-  buttonEnabledPurple: '#155653',
-  buttonDisabledPurple: '#9BB3B1',
+  headerDarkPurple: '#1074E0',
+  buttonEnabledPurple: '#1074E0',
+  buttonDisabledPurple: '#A8C4E8',
 
   background: '#FFFFFF',
   surface: '#FFFFFF',
   inputFill: '#F4F4F4',
-  textPrimary: '#123F3D',
-  textSecondary: '#526C64',
+  textPrimary: '#102A43',
+  textSecondary: '#5B6B7C',
   border: '#E5E7EB',
-  linkBlue: '#2563EB',
+  linkBlue: '#1074E0',
   success: '#22C55E',
   white: '#FFFFFF',
   black: '#000000',
   red: '#F44336',
   transparent: 'transparent',
 
-  brandName: '1FCTrade',
-  brandAccent: '#D6DF91',
+  brandName: 'Infinn',
+  brandAccent: '#B8D9FF',
   supportPhone: '+91 86557 02390',
   supportPhoneTel: '+918655702390',
-  supportEmail: 'support@1fcsecurities.com',
-  copyright: '© 2026 1FC Securities Pvt Ltd',
+  supportEmail: 'support@infinn.in',
+  copyright: '© 2026 Infinn',
 
-  /** Design frame — 1FC Concierge */
+  /** Design frame — Infinn Vendor onboarding */
   frameWidth: 390,
   frameHeight: 844,
 
-  /** Groww-like spacing scale (light theme + 1FC colors) */
+  /** Spacing scale for the light Infinn theme */
   spacingXs: 6,
   spacingSm: 10,
   spacingMd: 14,
@@ -91,7 +91,7 @@ export const KycTheme = {
   input: {
     borderRadius: 12,
     borderColor: '#E5E7EB',
-    focusedBorderColor: '#155653',
+    focusedBorderColor: '#1074E0',
     focusedBorderWidth: 1.5,
     errorBorderColor: '#F44336',
     paddingHorizontal: 16,
@@ -103,7 +103,7 @@ export const KycTheme = {
   },
 
   button: {
-    backgroundColor: '#155653',
+    backgroundColor: '#1074E0',
     color: '#FFFFFF',
     paddingVertical: 16,
     paddingHorizontal: 20,

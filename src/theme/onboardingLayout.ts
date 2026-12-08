@@ -1,6 +1,6 @@
 /**
- * Pixel layout tokens from Figma 1FC Concierge
- * https://www.figma.com/design/CLA5QXdDGbVQAGkD2Tv0vg/1FC?node-id=17-801
+ * Pixel layout tokens from Infinn Vendor onboarding Figma
+ * https://www.figma.com/design/IQEIQCd2Z43P9WqUu260i0/User-Onbording----Vendor?node-id=1542-2871&p=f
  * Frame: 390×844 — do not "improve"; match reference.
  */
 export const OnboardingLayout = {
@@ -33,7 +33,7 @@ export const OnboardingLayout = {
     marginTop: 4,
     fontSize: 13,
     lineHeight: 18,
-    color: '#526C64',
+    color: '#5B6B7C',
     fontWeight: '500' as const,
   },
 
@@ -48,7 +48,7 @@ export const OnboardingLayout = {
     padV: 10,
     labelSize: 11,
     labelLineHeight: 15,
-    labelColor: '#526C64',
+    labelColor: '#5B6B7C',
     valueSize: 17,
     valueLineHeight: 22,
     valueTracking: -0.4,
@@ -114,16 +114,16 @@ export const OnboardingLayout = {
   },
 
   colors: {
-    primary: '#155653',
-    primaryBtn: '#155653',
-    footerBg: '#093C3D',
-    arrowAccent: '#D6DF91',
-    text: '#123F3D',
-    textSecondary: '#526C64',
-    change: '#155653',
+    primary: '#1074E0',
+    primaryBtn: '#1074E0',
+    footerBg: '#0050C8',
+    arrowAccent: '#B8D9FF',
+    text: '#102A43',
+    textSecondary: '#5B6B7C',
+    change: '#1074E0',
     card: '#F4F4F4',
     border: '#E5E7EB',
     white: '#FFFFFF',
-    pageBg: '#FAFAF5',
+    pageBg: '#FFFFFF',
   },
 } as const;

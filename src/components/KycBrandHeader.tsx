@@ -9,7 +9,7 @@ interface KycBrandHeaderProps {
 }
 
 /**
- * Brand header: white bar + 1FCTrade logo left.
+ * Brand header: white bar + Infinn logo left.
  */
 export function KycBrandHeader({trailing}: KycBrandHeaderProps) {
   const insets = useSafeAreaInsets();

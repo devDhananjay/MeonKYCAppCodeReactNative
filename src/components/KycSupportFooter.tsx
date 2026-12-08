@@ -3,7 +3,7 @@ import {Linking, Pressable, Text, View} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {KycTheme} from '../theme/kycTheme';
 
-/** Dark-green support footer from Figma 1FC Concierge. */
+/** Infinn-blue support footer from the vendor onboarding design. */
 export function KycSupportFooter() {
   const insets = useSafeAreaInsets();
   return (

@@ -86,8 +86,8 @@ function GrowwCheck({checked, locked}: {checked: boolean; locked?: boolean}) {
         height: 22,
         borderRadius: 5,
         borderWidth: checked ? 0 : 1.5,
-        borderColor: locked ? '#C5D0CE' : '#9CA3AF',
-        backgroundColor: checked ? (locked ? '#9BB3B1' : KycTheme.primary) : 'transparent',
+        borderColor: locked ? KycTheme.border : '#9CA3AF',
+        backgroundColor: checked ? (locked ? KycTheme.buttonDisabledPurple : KycTheme.primary) : 'transparent',
         alignItems: 'center',
         justifyContent: 'center',
       }}>

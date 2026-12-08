@@ -55,7 +55,7 @@ function NotFoundScreen(_: NotFoundScreenProps) {
   return <PageNotFound />;
 }
 
-/** Step-wise 1FCTrade onboarding (`/onboarding`). */
+/** Step-wise Infinn onboarding (`/onboarding`). */
 function OnboardingScreen(_props: OnboardingScreenProps) {
   return <OnboardingFlowPage />;
 }
